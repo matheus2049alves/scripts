@@ -94,55 +94,49 @@ local function get_active_range(pos, ranges)
     return nil
 end
 
+local function append_word_ass(parts, word, w_start, w_end, ranges, in_underline)
+    local range = get_active_range(w_start, ranges)
+    if range then
+        if not in_underline then
+            table.insert(parts, string.format("{\\1c%s\\u1}%s", range.color, word))
+            in_underline = true
+        else
+            table.insert(parts, string.format("{\\1c%s}%s", range.color, word))
+        end
+        if w_end >= range.end_pos then
+            table.insert(parts, "{\\u0}"); in_underline = false
+        end
+        return in_underline
+    end
+    if in_underline then table.insert(parts, "{\\u0}"); in_underline = false end
+    table.insert(parts, string.format("{\\1c%s}%s", M.classify_word(word), word))
+    return false
+end
+
 -- Gera a linha da legenda com formatação ASS limpa e sublinhado em termos de destaque
 function M.format_ass_line(cleaned_text, font_size, expressions)
     if not cleaned_text or cleaned_text == "" then return "" end
 
-    local size = font_size or 28
-    local prefix = string.format("{\\an2\\fs%d\\b1\\bord2.5\\3c&H000000&\\shad1\\4c&H000000&}", size)
+    local prefix = string.format("{\\an2\\fs%d\\b1\\bord2.5\\3c&H000000&\\shad1\\4c&H000000&}", font_size or 28)
     local ranges = find_expression_ranges(cleaned_text, expressions, M.known_words, M.manual_known, M.postponed, M.known_senses)
-    local parts, pos, total_len = {}, 1, #cleaned_text
-    local in_underline = false
+    local parts, pos, total_len, in_underline = {}, 1, #cleaned_text, false
 
     while pos <= total_len do
         local w_start, w_end = cleaned_text:find("[%w']+", pos)
         if not w_start then
-            if in_underline then table.insert(parts, "{\\u0}"); in_underline = false end
+            if in_underline then table.insert(parts, "{\\u0}") end
             table.insert(parts, string.format("{\\1c%s}%s", M.colors.neutral, cleaned_text:sub(pos)))
-            break
+            return prefix .. table.concat(parts, "")
         end
-
         if w_start > pos then
-            local punct = cleaned_text:sub(pos, w_start - 1)
             local range = get_active_range(pos, ranges)
-            if range and in_underline then
-                table.insert(parts, punct)
-            else
+            if not (range and in_underline) then
                 if in_underline then table.insert(parts, "{\\u0}"); in_underline = false end
-                table.insert(parts, string.format("{\\1c%s}%s", M.colors.neutral, punct))
+                table.insert(parts, string.format("{\\1c%s}", M.colors.neutral))
             end
+            table.insert(parts, cleaned_text:sub(pos, w_start - 1))
         end
-
-        local word = cleaned_text:sub(w_start, w_end)
-        local range = get_active_range(w_start, ranges)
-
-        if range then
-            if not in_underline then
-                table.insert(parts, string.format("{\\1c%s\\u1}%s", range.color, word))
-                in_underline = true
-            else
-                table.insert(parts, string.format("{\\1c%s}%s", range.color, word))
-            end
-            if w_end >= range.end_pos then
-                table.insert(parts, "{\\u0}")
-                in_underline = false
-            end
-        else
-            if in_underline then table.insert(parts, "{\\u0}"); in_underline = false end
-            local color = M.classify_word(word)
-            table.insert(parts, string.format("{\\1c%s}%s", color, word))
-        end
-
+        in_underline = append_word_ass(parts, cleaned_text:sub(w_start, w_end), w_start, w_end, ranges, in_underline)
         pos = w_end + 1
     end
 
@@ -199,7 +193,7 @@ function M.load_manual_cache(path)
     local list, err = utils.parse_json(content)
     if not list or type(list) ~= "table" then return false end
     for _, w in ipairs(list) do
-        local norm = cleaner.normalize_word(w)
+        local norm = cleaner.normalize_item(w)
         if norm ~= "" then M.manual_known[norm] = true end
     end
     return true

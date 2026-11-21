@@ -1,5 +1,5 @@
 -- minerator_selector.lua
--- Menu interativo OSD para seleção do termo específico a minerar
+-- Menu interativo OSD para selecao do termo especifico a minerar
 
 local cleaner = require("minerator_cleaner")
 local stopwords = require("minerator_stopwords")
@@ -10,110 +10,121 @@ local M = {}
 M.active = false
 M.menu_overlay = mp.create_osd_overlay("ass-events")
 
--- Destaca a palavra ou expressão escolhida dentro da frase com tag HTML
+local function ci_word_pattern(term)
+    local esc = term:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+    local ci = esc:gsub("%a", function(c) return "[" .. c:lower() .. c:upper() .. "]" end)
+    return "%f[%w']" .. ci .. "%f[^%w']"
+end
+
+-- Destaca a palavra ou expressao escolhida dentro da frase com tag HTML
 function M.highlight_term(sentence, term, color)
     if not sentence or not term or term == "" or term == sentence or term == "Frase inteira" then
         return sentence
     end
-    local highlight_color = color or "rgb(0, 255, 127)"
-    local escaped_term = term:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
-    local pattern = "([%s%p]?)(" .. escaped_term .. ")([%s%p]?)"
+    local col = color or "rgb(0, 255, 127)"
+    local span_tpl = '<span style="color: %s; font-weight: bold;">%s</span>'
 
-    local replaced, count = sentence:gsub(pattern, function(pre, matched, post)
-        return string.format('%s<span style="color: %s; font-weight: bold;">%s</span>%s', pre, highlight_color, matched, post)
+    -- 1. Tenta casar via matcher (suporta flexoes verbais e phrasal verbs separaveis)
+    local s, e, matched = matcher.find_expression_in_text(sentence, term)
+    if s and e and matched then
+        return sentence:sub(1, s - 1) .. string.format(span_tpl, col, matched) .. sentence:sub(e + 1)
+    end
+
+    -- 2. Fallback: busca case-insensitive com fronteiras de palavra (evita "art" em "start")
+    local pat = ci_word_pattern(term)
+    local replaced, count = sentence:gsub(pat, function(m)
+        return string.format(span_tpl, col, m)
     end, 1)
-
     if count > 0 then return replaced end
-    return sentence .. string.format(' <span style="color: %s; font-weight: bold;">[%s]</span>', highlight_color, term)
+
+    return sentence .. string.format(' <span style="color: %s; font-weight: bold;">[%s]</span>', col, term)
 end
 
 -- Extrai todos os termos desconhecidos candidatos da frase de forma concisa
 function M.extract_candidates(sentence, known_words, detected_expressions, mode)
-    local candidates = {}
-    local seen = {}
+    local candidates, seen = {}, {}
     local is_known_mode = (mode == "known")
 
-    -- 1. Inclui expressões multi-palavra detectadas (inclui novo sentido mesmo se conhecida)
     if detected_expressions then
         for _, expr in ipairs(detected_expressions) do
             local text = expr.matchedText or expr.canonical
             local norm = cleaner.normalize_item(text)
             local can_norm = cleaner.normalize_item(expr.canonical or "")
             local is_known = (norm ~= "" and known_words[norm]) or (can_norm ~= "" and known_words[can_norm])
-            local is_new_sense = (expr.type == "new_sense")
-            if norm ~= "" and not seen[norm] and (not is_known or is_new_sense or is_known_mode) then
+            if norm ~= "" and not seen[norm] and (not is_known or expr.type == "new_sense" or is_known_mode) then
                 seen[norm] = true
                 table.insert(candidates, {
-                    text = text,
-                    canonical = expr.canonical or text,
-                    type = expr.type or "expression",
-                    sense = expr.sense
+                    text = text, canonical = expr.canonical or text,
+                    type = expr.type or "expression", sense = expr.sense
                 })
             end
         end
     end
 
-    -- 2. Inclui palavras simples que são novas (e não pertencem a expressões já listadas)
-    local words = cleaner.extract_words(sentence)
-    for _, w in ipairs(words) do
+    for _, w in ipairs(cleaner.extract_words(sentence)) do
         if not stopwords.is_function_word(w) and (not known_words[w] or is_known_mode) and not seen[w] then
-            local in_expression = false
+            local in_expr = false
             for _, expr in ipairs(candidates) do
-                if expr.type ~= "sentence" and expr.type ~= "all" and (matcher.is_word_in_expression(w, expr.text or "") or matcher.is_word_in_expression(w, expr.canonical or "")) then
-                    in_expression = true
-                    break
+                if matcher.is_word_in_expression(w, expr.text or "") or matcher.is_word_in_expression(w, expr.canonical or "") then
+                    in_expr = true; break
                 end
             end
-
-            if not in_expression then
+            if not in_expr then
                 seen[w] = true
-                table.insert(candidates, {
-                    text = w,
-                    canonical = w,
-                    type = "word"
-                })
+                table.insert(candidates, { text = w, canonical = w, type = "word" })
             end
         end
     end
 
-    -- 3. Adiciona a opção de lote (todas as palavras no modo known ou frase inteira no mining)
     if is_known_mode then
-        table.insert(candidates, {
-            text = "Todas as palavras da frase",
-            canonical = sentence,
-            type = "all"
-        })
+        table.insert(candidates, { text = sentence, label = "Todas as palavras da frase", canonical = sentence, type = "all" })
     else
-        table.insert(candidates, {
-            text = "Frase inteira",
-            canonical = sentence,
-            type = "sentence"
-        })
+        table.insert(candidates, { text = sentence, label = "Frase inteira", canonical = sentence, type = "sentence" })
     end
-
     return candidates
 end
 
--- Desativa o menu OSD e remove os binds temporários
 function M.close_menu()
     M.active = false
     M.menu_overlay:remove()
-    for i = 1, 9 do
-        mp.remove_key_binding("minerator-choice-" .. i)
-    end
+    for i = 0, 9 do mp.remove_key_binding("minerator-choice-" .. i) end
     mp.remove_key_binding("minerator-cancel-esc")
     mp.remove_key_binding("minerator-cancel-q")
 end
 
--- Exibe o menu OSD e captura a tecla numérica do usuário
+local TAG_MAP = {
+    new_sense = "{\\1c&HFF88B3&}[Novo Sentido]{\\1c&HFFFFFF&}",
+    word      = "{\\1c&H79BAE6&}[Palavra]{\\1c&HFFFFFF&}",
+    sentence  = "{\\1c&HAFA39C&}[Sentenca]{\\1c&HFFFFFF&}",
+    all       = "{\\1c&HC8D48B&}[Todas]{\\1c&HFFFFFF&}"
+}
+
+local function format_candidate_line(key_label, cand)
+    local label = cand.label or cand.text
+    local tag = TAG_MAP[cand.type] or "{\\1c&HC8D48B&}[Expressao]{\\1c&HFFFFFF&}"
+    return string.format("   {\\1c&H79BAE6&}[%s]{\\1c&HFFFFFF&}  %s  %s\\N", key_label, label, tag)
+end
+
+local function bind_choice_key(key_str, cand, on_select)
+    mp.add_forced_key_binding(key_str, "minerator-choice-" .. key_str, function()
+        M.close_menu()
+        if on_select then on_select(cand) end
+    end)
+end
+
 function M.open_menu(candidates, on_select, on_cancel, opts_menu)
     if M.active then M.close_menu() end
     M.active = true
-
     opts_menu = opts_menu or {}
+
     local border = opts_menu.border_color or "&H79BAE6&"
     local cancel_col = opts_menu.cancel_color or "&HAFA39C&"
     local title = opts_menu.title_text or "  {\\1c&H79BAE6&}MINERAR NO ANKI{\\1c&HFFFFFF&} — Escolha a palavra ou expressao em foco:\\N"
+
+    local regular, sentence_cand = {}, nil
+    for _, c in ipairs(candidates) do
+        if c.type == "sentence" and not sentence_cand then sentence_cand = c else table.insert(regular, c) end
+    end
 
     local lines = {
         "{\\an5\\fs22\\b1\\bord2\\3c&H000000&\\shad1\\1c&HFFFFFF&}",
@@ -122,33 +133,22 @@ function M.open_menu(candidates, on_select, on_cancel, opts_menu)
         string.format("{\\1c%s}───────────────────────────────────────────────{\\1c&HFFFFFF&}\\N", border)
     }
 
-    local max_items = math.min(#candidates, 9)
+    local max_items = math.min(#regular, 9)
     for i = 1, max_items do
-        local cand = candidates[i]
-        local label = cand.text
-        local tag = (cand.type == "new_sense") and "{\\1c&HFF88B3&}[Novo Sentido]{\\1c&HFFFFFF&}"
-            or (cand.type == "word") and "{\\1c&H79BAE6&}[Palavra]{\\1c&HFFFFFF&}"
-            or (cand.type == "sentence") and "{\\1c&HAFA39C&}[Sentenca]{\\1c&HFFFFFF&}"
-            or (cand.type == "all") and "{\\1c&HC8D48B&}[Todas]{\\1c&HFFFFFF&}"
-            or "{\\1c&HC8D48B&}[Expressao]{\\1c&HFFFFFF&}"
-
-        table.insert(lines, string.format("   {\\1c&H79BAE6&}[%d]{\\1c&HFFFFFF&}  %s  %s\\N", i, label, tag))
-
-        local idx = i
-        mp.add_forced_key_binding(tostring(idx), "minerator-choice-" .. idx, function()
-            M.close_menu()
-            if on_select then on_select(candidates[idx]) end
-        end)
+        table.insert(lines, format_candidate_line(tostring(i), regular[i]))
+        bind_choice_key(tostring(i), regular[i], on_select)
+    end
+    if sentence_cand then
+        table.insert(lines, format_candidate_line("0", sentence_cand))
+        bind_choice_key("0", sentence_cand, on_select)
     end
 
+    local range_lbl = (max_items > 0 and ("1-" .. max_items .. (sentence_cand and ",0" or "")) or "0")
     table.insert(lines, string.format("{\\1c%s}───────────────────────────────────────────────{\\1c&HFFFFFF&}\\N", border))
-    table.insert(lines, string.format("  Pressione {\\1c&H79BAE6&}[1-%d]{\\1c&HFFFFFF&} para escolher | {\\1c%s}[ESC/Q]{\\1c&HFFFFFF&} Cancelar\\N", max_items, cancel_col))
+    table.insert(lines, string.format("  Pressione {\\1c&H79BAE6&}[%s]{\\1c&HFFFFFF&} para escolher | {\\1c%s}[ESC/Q]{\\1c&HFFFFFF&} Cancelar\\N", range_lbl, cancel_col))
     table.insert(lines, string.format("{\\1c%s}═══════════════════════════════════════════════{\\1c&HFFFFFF&}", border))
 
-    local cancel_fn = function()
-        M.close_menu()
-        if on_cancel then on_cancel() end
-    end
+    local cancel_fn = function() M.close_menu(); if on_cancel then on_cancel() end end
     mp.add_forced_key_binding("ESC", "minerator-cancel-esc", cancel_fn)
     mp.add_forced_key_binding("q", "minerator-cancel-q", cancel_fn)
 
@@ -156,7 +156,6 @@ function M.open_menu(candidates, on_select, on_cancel, opts_menu)
     M.menu_overlay:update()
 end
 
--- Abre menu interativo para marcar palavra ou expressão como "Já Sabia" (Âmbar)
 function M.open_known_menu(sentence, classifier, analyzer, manual_cache_file, on_complete)
     local exprs = analyzer and analyzer.find_expressions_in_sentence(sentence) or {}
     local all_known = {}
@@ -165,17 +164,14 @@ function M.open_known_menu(sentence, classifier, analyzer, manual_cache_file, on
 
     local candidates = M.extract_candidates(sentence, all_known, exprs, "known")
     if #candidates <= 1 then
-        mp.osd_message("[AnkiMinerator] Todas as palavras da frase ja sao conhecidas!", 2.5)
-        return
+        mp.osd_message("[AnkiMinerator] Todas as palavras da frase ja sao conhecidas!", 2.5); return
     end
 
     mp.set_property_bool("pause", true)
     local menu_opts = {
         title_text = "  {\\1c&HC8CCBD&}JÁ SABIA{\\1c&HFFFFFF&} — Escolha o termo que você já conhece:\\N",
-        border_color = "&HC8CCBD&",
-        cancel_color = "&HAFA39C&"
+        border_color = "&HC8CCBD&", cancel_color = "&HAFA39C&"
     }
-
     M.open_menu(candidates, function(selected)
         mp.set_property_bool("pause", false)
         if selected.type == "all" then
@@ -187,9 +183,7 @@ function M.open_known_menu(sentence, classifier, analyzer, manual_cache_file, on
         end
         if manual_cache_file then classifier.save_manual_cache(manual_cache_file) end
         if on_complete then on_complete() end
-    end, function()
-        mp.set_property_bool("pause", false)
-    end, menu_opts)
+    end, function() mp.set_property_bool("pause", false) end, menu_opts)
 end
 
 return M

@@ -242,10 +242,18 @@ end
 
 function M.extract_meaning_from_back(back_text)
     if not back_text or back_text == "" then return "" end
-    local clean = back_text:gsub("<[^>]+>", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-    local m = clean:match("[Mm]eaning%s*:%s*([^.\r\n;]+)") or clean:match("[Ss]ignificado%s*:%s*([^.\r\n;]+)")
-    if m and #m > 2 then return m:match("^%s*(.-)%s*$") end
-    return clean:sub(1, 100)
+    local with_breaks = back_text:gsub("<[Bb][Rr]%s*/?>", "\n")
+        :gsub("</[Dd][Ii][Vv]>", "\n")
+        :gsub("</[Pp]>", "\n")
+        :gsub("</[Ll][Ii]>", "\n")
+    local clean = with_breaks:gsub("<[^>]+>", " "):gsub("[ \t]+", " ")
+    local m = clean:match("[Mm]eaning%s*:%s*([^\r\n]+)") or clean:match("[Ss]ignificado%s*:%s*([^\r\n]+)")
+    if not m then return "" end
+    m = m:gsub("%s*[Ss]ynonyms%s*:.*$", "")
+        :gsub("%s*[Ee]xpression%s+[Bb]reakdown%s*:.*$", "")
+        :gsub("%s*•.*$", "")
+        :gsub("^%s*(.-)%s*$", "%1")
+    return (#m > 2) and m or ""
 end
 
 return M

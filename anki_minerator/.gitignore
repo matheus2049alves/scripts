@@ -1,0 +1,10 @@
+# Caches locais e logs pessoais (nao versionar dados do usuario)
+vocab_cache.json
+senses_cache.json
+manual_known_cache.json
+sync_meta.json
+gemini_last_response.json
+cache/
+logs/
+*_expressions.json
+tests/last_run.log

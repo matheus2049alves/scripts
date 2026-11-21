@@ -6,6 +6,7 @@ local utils = require("mp.utils")
 local gemini = require("minerator_gemini")
 local cleaner = require("minerator_cleaner")
 local matcher = require("minerator_matcher")
+local media = require("minerator_media")
 
 local M = {}
 
@@ -51,17 +52,12 @@ function M.save_cached_expressions(video_path, expressions_list)
     return true
 end
 
--- Localiza o executável FFmpeg para extração de trilhas de texto
+-- Localiza o executavel FFmpeg delegando para minerator_media
 function M.find_ffmpeg()
-    if M.ffmpeg_path and M.ffmpeg_path ~= "" then
-        local f = io.open(M.ffmpeg_path, "r")
-        if f then f:close(); return M.ffmpeg_path end
+    if M.ffmpeg_path and M.ffmpeg_path ~= "" and media.ffmpeg_path == "" then
+        media.ffmpeg_path = M.ffmpeg_path
     end
-    local f_mpv = io.open("C:\\mpv\\ffmpeg.exe", "r")
-    if f_mpv then f_mpv:close(); return "C:\\mpv\\ffmpeg.exe" end
-
-    local res = mp.command_native({ name = "subprocess", playback_only = false, capture_stdout = true, args = { "ffmpeg.exe", "-version" } })
-    return res.status == 0 and "ffmpeg.exe" or nil
+    return media.find_ffmpeg()
 end
 
 -- Obtém o índice relativo da trilha de legenda selecionada no contêiner
