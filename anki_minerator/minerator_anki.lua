@@ -1,37 +1,38 @@
 -- minerator_anki.lua
--- Comunicacao com AnkiConnect via curl no mpv (Windows)
+-- Comunicacao com AnkiConnect (assincrono via coroutine/http)
 
 local utils = require("mp.utils")
+local msg = require("mp.msg")
 local cleaner = require("minerator_cleaner")
 local matcher = require("minerator_matcher")
+local http = require("minerator_http")
+local fs = require("minerator_fs")
 
 local M = {}
 
 M.anki_url = "http://127.0.0.1:8765"
 M.known_senses = {}
 
--- Executa uma requisicao sincrona ao AnkiConnect via curl
-function M.request(action, params)
-    local json_str = utils.format_json({ action = action, version = 6, params = params or {} })
-    if not json_str then return nil, "Falha ao serializar JSON para AnkiConnect" end
+-- Executa uma requisicao ao AnkiConnect via http.post_json (assincrono dentro de coroutine)
+function M.request(action, params, timeout_s)
+    local resp = http.post_json(M.anki_url, {
+        action = action, version = 6, params = params or {}
+    }, { timeout = timeout_s or 8 })
 
-    local res = mp.command_native({
-        name = "subprocess", playback_only = false, capture_stdout = true, capture_stderr = true,
-        args = { "curl.exe", "-s", "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-d", json_str, M.anki_url }
-    })
-
-    if res.status ~= 0 or not res.stdout or res.stdout == "" then
+    if resp.err or resp.status == 0 or not resp.body or resp.body == "" then
         return nil, "AnkiConnect inacessivel em " .. M.anki_url
     end
 
-    local data, parse_err = utils.parse_json(res.stdout)
-    if parse_err or not data then return nil, "Resposta invalida do AnkiConnect: " .. tostring(parse_err) end
+    local data, parse_err = utils.parse_json(resp.body)
+    if parse_err or not data then
+        return nil, "Resposta invalida do AnkiConnect: " .. tostring(parse_err)
+    end
     if data.error then return nil, tostring(data.error) end
     return data.result, nil
 end
 
 function M.check_status()
-    local version, err = M.request("version")
+    local version, err = M.request("version", nil, 3)
     if err or not version then return false, err or "Desconectado" end
     return true, "AnkiConnect v" .. tostring(version)
 end
@@ -42,7 +43,7 @@ function M.get_model_fields(model_name)
 end
 
 function M.store_media(filename, local_file_path)
-    return M.request("storeMediaFile", { filename = filename, path = local_file_path })
+    return M.request("storeMediaFile", { filename = filename, path = local_file_path }, 15)
 end
 
 function M.add_card(deck_name, model_name, fields_table, tags_table)
@@ -51,10 +52,9 @@ function M.add_card(deck_name, model_name, fields_table, tags_table)
         tags = tags_table or { "anki-minerator", "mpv-mining" },
         options = { allowDuplicate = false, duplicateScope = "deck" }
     }
-    return M.request("addNote", { note = note_params })
+    return M.request("addNote", { note = note_params }, 10)
 end
 
--- Adiciona um sentido semantico evitando duplicatas exatas (case-insensitive)
 function M.add_sense(senses_tbl, term, meaning)
     if not senses_tbl or not term or term == "" or not meaning then return false end
     local trimmed = meaning:match("^%s*(.-)%s*$") or ""
@@ -71,7 +71,6 @@ function M.add_sense(senses_tbl, term, meaning)
     return true
 end
 
--- Extrai destaques e palavras limpas de uma frente e verso
 function M.extract_front_vocab(front_val, back_val, known_words, senses_tbl)
     if not front_val or front_val == "" then return 0 end
     local count = 0
@@ -118,7 +117,7 @@ local function extract_words_from_notes(notes, known_words, front_field, back_fi
 end
 
 local function fetch_vocabulary_by_query(query, front_field, back_field)
-    local note_ids, err = M.request("findNotes", { query = query })
+    local note_ids, err = M.request("findNotes", { query = query }, 10)
     if err or not note_ids then return nil, err or "Nenhuma nota encontrada" end
     if #note_ids == 0 then return {}, nil end
 
@@ -127,9 +126,11 @@ local function fetch_vocabulary_by_query(query, front_field, back_field)
     for i = 1, #note_ids, batch_size do
         local batch = {}
         for j = i, math.min(i + batch_size - 1, #note_ids) do table.insert(batch, note_ids[j]) end
-        local notes_info = M.request("notesInfo", { notes = batch })
+        local notes_info, batch_err = M.request("notesInfo", { notes = batch }, 15)
         if notes_info then
             extract_words_from_notes(notes_info, words, front_field, back_field)
+        else
+            msg.warn("Lote de notesInfo falhou: " .. tostring(batch_err))
         end
     end
     return words, nil
@@ -148,7 +149,7 @@ end
 
 function M.load_from_tsv(tsv_path)
     local f = io.open(tsv_path, "r")
-    if not f then return nil, "Nao foi possivel abrir o arquivo TSV: " .. tostring(tsv_path) end
+    if not f then return nil, "Nao foi possivel abrir TSV: " .. tostring(tsv_path) end
     local known_words, lines_read = {}, 0
     for line in f:lines() do
         if not line:match("^#") and line:match("%S") then
@@ -166,18 +167,12 @@ end
 function M.save_cache(cache_path, known_words)
     local word_list = {}
     for w, _ in pairs(known_words) do table.insert(word_list, w) end
-    local json_str = utils.format_json(word_list)
-    if not json_str then return false end
-    local f = io.open(cache_path, "w"); if not f then return false end
-    f:write(json_str); f:close()
-    return true
+    return fs.write_json(cache_path, word_list)
 end
 
 function M.load_cache(cache_path)
-    local f = io.open(cache_path, "r"); if not f then return nil end
-    local content = f:read("*all"); f:close()
-    local list = utils.parse_json(content)
-    if not list or type(list) ~= "table" then return nil end
+    local list = fs.read_json(cache_path)
+    if not list then return nil end
     local known_words = {}
     for _, w in ipairs(list) do known_words[w] = true end
     return known_words
@@ -185,31 +180,24 @@ end
 
 function M.save_senses_cache(cache_path, senses)
     if not cache_path or cache_path == "" then return false end
-    local f = io.open(cache_path, "w"); if not f then return false end
-    f:write(utils.format_json(senses or {}) or "{}"); f:close()
-    return true
+    return fs.write_json(cache_path, senses or {})
 end
 
 function M.load_senses_cache(cache_path)
     if not cache_path or cache_path == "" then return {} end
-    local f = io.open(cache_path, "r"); if not f then return {} end
-    local content = f:read("*all"); f:close()
-    local data = utils.parse_json(content)
-    return (data and type(data) == "table") and data or {}
+    return fs.read_json(cache_path) or {}
 end
 
 function M.get_last_sync_date(meta_path)
-    local f = io.open(meta_path, "r"); if not f then return nil end
-    local content = f:read("*all"); f:close()
-    local data = utils.parse_json(content)
-    return (data and type(data) == "table") and data.last_sync_date or nil
+    local data = fs.read_json(meta_path)
+    return data and data.last_sync_date or nil
 end
 
 function M.save_last_sync_date(meta_path, date_str)
-    local f = io.open(meta_path, "w"); if not f then return false end
-    f:write(utils.format_json({ last_sync_date = date_str or os.date("%Y-%m-%d"), timestamp = os.time() }) or "{}")
-    f:close()
-    return true
+    local meta = fs.read_json(meta_path) or {}
+    meta.last_sync_date = date_str or os.date("%Y-%m-%d")
+    meta.timestamp = os.time()
+    return fs.write_json(meta_path, meta)
 end
 
 function M.is_synced_today(meta_path)

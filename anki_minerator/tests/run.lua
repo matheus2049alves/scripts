@@ -25,7 +25,10 @@ local suites = {
     "test_cleaner",
     "test_matcher",
     "test_selector",
-    "test_classifier_cache"
+    "test_classifier_cache",
+    "test_proc_http",
+    "test_config_fs",
+    "test_jobs"
 }
 
 for _, name in ipairs(suites) do
