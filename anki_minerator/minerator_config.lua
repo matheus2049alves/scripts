@@ -25,6 +25,11 @@ M.DEFAULTS = {
     ffmpeg_path = "",
     gemini_api_key = "",
     gemini_model = "gemini-3.5-flash-lite",
+    gemini_fallback_models = "gemini-3.5-flash,gemini-flash-latest",
+    gemini_thinking_level = "minimal",
+    note_format = "minerator",
+    minerator_model_name = "AnkiMinerator",
+    context_words_as_known = true,
     -- Atalhos configuraveis
     key_mine = "m",
     key_mine_direct = "Ctrl+m",

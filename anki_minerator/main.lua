@@ -20,33 +20,38 @@ local migration = require("minerator_migration")
 local proc = require("minerator_proc")
 local jobs = require("minerator_jobs")
 local miner = require("minerator_miner")
+local vocab = require("minerator_vocab")
+local fs = require("minerator_fs")
 
 local opts = config.load(script_dir)
 anki.anki_url = opts.anki_url
 media.ffmpeg_path, analyzer.ffmpeg_path = opts.ffmpeg_path, opts.ffmpeg_path
 media.audio_padding_start, media.audio_padding_end = opts.audio_padding_start, opts.audio_padding_end
 
+local vocab_v2, senses_v2 = vocab.get_v2_paths(script_dir)
 local paths = {
-    vocab_cache = (opts.cache_path ~= "") and opts.cache_path or utils.join_path(script_dir, "vocab_cache.json"),
+    vocab_legacy = (opts.cache_path ~= "") and opts.cache_path or utils.join_path(script_dir, "vocab_cache.json"),
+    senses_legacy = utils.join_path(script_dir, "senses_cache.json"),
+    vocab_v2 = vocab_v2,
+    senses_v2 = senses_v2,
     manual_cache = utils.join_path(script_dir, "manual_known_cache.json"),
-    sync_meta = utils.join_path(script_dir, "sync_meta.json"),
-    senses_cache = utils.join_path(script_dir, "senses_cache.json")
+    sync_meta = utils.join_path(script_dir, "sync_meta.json")
 }
 
 local overlay = mp.create_osd_overlay("ass-events")
 local last_cue = nil
-local needs_full_sync = migration.run_if_needed(script_dir, paths.vocab_cache, paths.senses_cache, paths.sync_meta)
+local needs_full_sync = migration.run_if_needed(script_dir, paths.vocab_legacy, paths.senses_legacy, paths.sync_meta)
 
 local function init_vocabulary()
     classifier.load_manual_cache(paths.manual_cache)
-    classifier.known_senses = anki.load_senses_cache(paths.senses_cache) or {}
-    anki.known_senses = classifier.known_senses
-    local cached = anki.load_cache(paths.vocab_cache)
-    if cached then classifier.known_words = cached; return end
-
-    if opts.tsv_fallback_path and opts.tsv_fallback_path ~= "" then
-        local tsv_words = anki.load_from_tsv(opts.tsv_fallback_path)
-        if tsv_words then classifier.known_words = tsv_words; anki.save_cache(paths.vocab_cache, tsv_words) end
+    local loaded = vocab.load(paths.vocab_v2, paths.vocab_legacy, paths.senses_v2, paths.senses_legacy)
+    if loaded then
+        vocab.sync_to_classifier(classifier, opts.context_words_as_known)
+        return
+    end
+    if opts.tsv_fallback_path and opts.tsv_fallback_path ~= "" and anki.load_from_tsv(opts.tsv_fallback_path) then
+        vocab.save(paths.vocab_v2, paths.senses_v2)
+        vocab.sync_to_classifier(classifier, opts.context_words_as_known)
     end
 end
 
@@ -91,51 +96,47 @@ local function open_mining_selector(direct)
     if direct or (#candidates == 2 and candidates[1].type ~= "sentence") then
         enqueue_mining(cue_snap, candidates[1]); return
     end
-
     mp.set_property_bool("pause", true)
     selector.open_menu(candidates, function(sel)
         mp.set_property_bool("pause", false); enqueue_mining(cue_snap, sel)
     end, function() mp.set_property_bool("pause", false) end)
 end
 
-local function reload_vocabulary(silent)
-    proc.spawn(function()
-        if not silent then mp.osd_message("[AnkiMinerator] Sincronizando com AnkiConnect...", 1.5) end
-        local words = anki.fetch_deck_vocabulary(opts.deck_name, opts.front_field, opts.back_field)
-        if words then
-            classifier.known_words = words; classifier.known_senses = anki.known_senses
-            anki.save_cache(paths.vocab_cache, words); anki.save_senses_cache(paths.senses_cache, anki.known_senses)
-            migration.clear_full_sync_flag(paths.sync_meta); needs_full_sync = false
-            local count = 0; for _ in pairs(words) do count = count + 1 end
-            mp.osd_message(string.format("[AnkiMinerator] Vocabulario atualizado: %d palavras!", count), 3)
-        else
-            init_vocabulary()
-            if not silent then mp.osd_message("[AnkiMinerator] Anki offline. Vocabulario local recarregado", 3) end
-        end
-        if last_cue then update_sub_overlay(last_cue.text) end
-    end)
+local function perform_full_reload(silent)
+    if not silent then mp.osd_message("[AnkiMinerator] Sincronizando com AnkiConnect...", 1.5) end
+    local res, err = anki.fetch_deck_vocabulary(opts.deck_name, opts.front_field, opts.back_field)
+    if not res then
+        init_vocabulary()
+        if not silent then mp.osd_message("[AnkiMinerator] Anki offline. Vocabulario local mantido", 3) end
+        return
+    end
+    if res.partial then
+        init_vocabulary()
+        mp.osd_message(string.format("[AnkiMinerator] Sync parcial (%d lotes falharam). Cache mantido!", res.failed_batches), 4.5)
+        return
+    end
+    vocab.save(paths.vocab_v2, paths.senses_v2)
+    vocab.sync_to_classifier(classifier, opts.context_words_as_known)
+    migration.clear_full_sync_flag(paths.sync_meta); needs_full_sync = false
+    mp.osd_message(string.format("[AnkiMinerator] Vocabulario atualizado: %d termos!", vocab.count_known(opts.context_words_as_known)), 3)
+    if last_cue then update_sub_overlay(last_cue.text) end
 end
 
 local function try_daily_sync()
     proc.spawn(function()
         if needs_full_sync and anki.check_status() then
             mp.osd_message("[AnkiMinerator] Reconstruindo vocabulario limpo do Anki...", 2.5)
-            local words = anki.fetch_deck_vocabulary(opts.deck_name, opts.front_field, opts.back_field)
-            if words then
-                classifier.known_words = words; classifier.known_senses = anki.known_senses
-                anki.save_cache(paths.vocab_cache, words); anki.save_senses_cache(paths.senses_cache, anki.known_senses)
-                migration.clear_full_sync_flag(paths.sync_meta); needs_full_sync = false
-                if last_cue then update_sub_overlay(last_cue.text) end
-            end
-            return
+            perform_full_reload(true); return
         end
         if not opts.auto_sync_daily then return end
-        local count = anki.sync_daily(opts.deck_name, opts.auto_sync_days_back, paths.sync_meta,
-            classifier.known_words, paths.vocab_cache, opts.front_field, paths.senses_cache, opts.back_field)
+        local count, serr = anki.sync_daily(opts.deck_name, opts.auto_sync_days_back, paths.sync_meta,
+            paths.vocab_v2, paths.senses_v2, opts.front_field, opts.back_field, fs)
         if count and count > 0 then
-            classifier.known_senses = anki.known_senses
+            vocab.sync_to_classifier(classifier, opts.context_words_as_known)
             mp.osd_message(string.format("[AnkiMinerator] Sync diario: +%d novos termos!", count), 3.5)
             if last_cue then update_sub_overlay(last_cue.text) end
+        elseif serr and serr:match("^partial_sync:") then
+            mp.osd_message("[AnkiMinerator] Sync diario parcial; cache anterior mantido", 4)
         end
     end)
 end
@@ -173,7 +174,7 @@ config.bind_keys(opts, {
         mp.osd_message("[AnkiMinerator] Legenda Colorida: " .. (opts.color_enabled and "Ativada" or "Desativada"), 2)
         update_sub_overlay(mp.get_property("sub-text"))
     end,
-    key_reload_vocab = function() reload_vocabulary(false) end,
+    key_reload_vocab = function() proc.spawn(function() perform_full_reload(false) end) end,
     key_mark_known = function()
         if not last_cue or not last_cue.text then mp.osd_message("[AnkiMinerator] Nenhuma legenda ativa", 2); return end
         selector.open_known_menu(last_cue.text, classifier, analyzer, paths.manual_cache, function() update_sub_overlay(last_cue.text) end)

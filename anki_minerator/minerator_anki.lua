@@ -1,23 +1,26 @@
 -- minerator_anki.lua
--- Comunicacao com AnkiConnect (assincrono via coroutine/http)
+-- Comunicacao com AnkiConnect: modelo estruturado, dedupe antes da IA e sync robusto
 
 local utils = require("mp.utils")
 local msg = require("mp.msg")
 local cleaner = require("minerator_cleaner")
 local matcher = require("minerator_matcher")
 local http = require("minerator_http")
-local fs = require("minerator_fs")
+local vocab = require("minerator_vocab")
 
 local M = {}
 
 M.anki_url = "http://127.0.0.1:8765"
-M.known_senses = {}
 
--- Executa uma requisicao ao AnkiConnect via http.post_json (assincrono dentro de coroutine)
 function M.request(action, params, timeout_s)
-    local resp = http.post_json(M.anki_url, {
+    local payload_str = utils.format_json({
         action = action, version = 6, params = params or {}
-    }, { timeout = timeout_s or 8 })
+    })
+    if not payload_str then return nil, "Falha ao serializar JSON para AnkiConnect" end
+    -- Em LuaJIT/mpv, tabela vazia {} serializa como []; AnkiConnect exige objeto {}
+    payload_str = payload_str:gsub('"params":%[%]', '"params":{}')
+
+    local resp = http.post_json(M.anki_url, payload_str, { timeout = timeout_s or 8 })
 
     if resp.err or resp.status == 0 or not resp.body or resp.body == "" then
         return nil, "AnkiConnect inacessivel em " .. M.anki_url
@@ -39,59 +42,52 @@ end
 
 function M.get_model_fields(model_name)
     local fields, err = M.request("modelFieldNames", { modelName = model_name })
-    return (fields and not err) and fields or { "Front", "Back" }
+    return (fields and not err) and fields or {}
 end
 
 function M.store_media(filename, local_file_path)
     return M.request("storeMediaFile", { filename = filename, path = local_file_path }, 15)
 end
 
-function M.add_card(deck_name, model_name, fields_table, tags_table)
-    local note_params = {
-        deckName = deck_name, modelName = model_name, fields = fields_table,
-        tags = tags_table or { "anki-minerator", "mpv-mining" },
-        options = { allowDuplicate = false, duplicateScope = "deck" }
+-- Adiciona nota com midia atomica (audio/picture anexados apenas se a nota for aceita)
+function M.add_note_with_media(deck_name, model_name, fields, tags, audio_spec, picture_spec, allow_dup)
+    local note = {
+        deckName = deck_name,
+        modelName = model_name,
+        fields = fields,
+        tags = tags or { "anki-minerator", "mpv-mining" },
+        options = { allowDuplicate = (allow_dup == true), duplicateScope = "deck" }
     }
-    return M.request("addNote", { note = note_params }, 10)
+    if audio_spec then note.audio = { audio_spec } end
+    if picture_spec then note.picture = { picture_spec } end
+    return M.request("addNote", { note = note }, 15)
 end
 
-function M.add_sense(senses_tbl, term, meaning)
-    if not senses_tbl or not term or term == "" or not meaning then return false end
-    local trimmed = meaning:match("^%s*(.-)%s*$") or ""
-    if trimmed == "" then return false end
-    local key = cleaner.normalize_item(term)
-    if key == "" then return false end
+-- Verifica duplicata ANTES de chamar Gemini ou extrair audio
+function M.check_duplicate(deck_name, model_name, target, kind, is_minerator_model)
+    if kind == "new_sense" or kind == "sentence" then return false, nil end
+    local clean_target = cleaner.normalize_item(target)
+    if clean_target == "" then return false, nil end
 
-    senses_tbl[key] = senses_tbl[key] or {}
-    local low = trimmed:lower()
-    for _, existing in ipairs(senses_tbl[key]) do
-        if existing:lower() == low then return false end
-    end
-    table.insert(senses_tbl[key], trimmed)
-    return true
-end
-
-function M.extract_front_vocab(front_val, back_val, known_words, senses_tbl)
-    if not front_val or front_val == "" then return 0 end
-    local count = 0
-    local meaning = (senses_tbl and back_val) and matcher.extract_meaning_from_back(back_val) or ""
-
-    for _, tag in ipairs({ "<span[^>]*>(.-)</span>", "<b[^>]*>(.-)</b>" }) do
-        for hl in front_val:gmatch(tag) do
-            local clean_hl = cleaner.remove_media_refs(cleaner.remove_html_and_tags(hl))
-            local hn = cleaner.normalize_item(clean_hl)
-            if hn ~= "" and not hn:find("%d") then
-                if not known_words[hn] then known_words[hn] = true; count = count + 1 end
-                if meaning ~= "" then M.add_sense(senses_tbl, hn, meaning) end
+    if is_minerator_model then
+        local stub = { {
+            deckName = deck_name, modelName = model_name,
+            fields = { Target = target, Sentence = target },
+            options = { allowDuplicate = false, duplicateScope = "deck" }
+        } }
+        local res, err = M.request("canAddNotesWithErrorDetail", { notes = stub }, 5)
+        if not err and type(res) == "table" and res[1] then
+            if res[1].canAdd == false then
+                return true, string.format("Ja existe card para '%s' no deck", target)
             end
+            return false, nil
         end
     end
 
-    local clean_text = cleaner.remove_media_refs(cleaner.remove_html_and_tags(front_val))
-    for _, w in ipairs(cleaner.extract_words(clean_text)) do
-        if not known_words[w] then known_words[w] = true; count = count + 1 end
+    if vocab.has_target(clean_target) then
+        return true, string.format("Termo '%s' ja esta no vocabulario", target)
     end
-    return count
+    return false, nil
 end
 
 local function resolve_field_val(fields, preferred, fallbacks)
@@ -102,124 +98,110 @@ local function resolve_field_val(fields, preferred, fallbacks)
     return nil
 end
 
-local function extract_words_from_notes(notes, known_words, front_field, back_field)
-    local count = 0
-    for _, note in ipairs(notes) do
-        local fields = note.fields or {}
-        local front_val = resolve_field_val(fields, front_field, { "Front", "Frente" })
-        if not front_val then
-            for _, f_data in pairs(fields) do front_val = f_data.value; break end
+-- Extrai vocabulario respeitando note type dedicado vs modelo Basic legado
+function M.extract_note_vocab(note, front_field, back_field)
+    local fields = note.fields or {}
+    if fields.Target and fields.Target.value and fields.Target.value ~= "" then
+        local target_clean = cleaner.remove_html_and_tags(fields.Target.value)
+        vocab.add_target(target_clean)
+        local sense_val = (fields.Sense and fields.Sense.value ~= "" and fields.Sense.value)
+            or (fields.Meaning and fields.Meaning.value ~= "" and fields.Meaning.value)
+        if sense_val then vocab.add_sense(target_clean, cleaner.remove_html_and_tags(sense_val)) end
+        if fields.Sentence and fields.Sentence.value then
+            local sent = cleaner.remove_media_refs(cleaner.remove_html_and_tags(fields.Sentence.value))
+            for _, w in ipairs(cleaner.extract_words(sent)) do vocab.add_context_word(w) end
         end
-        local back_val = resolve_field_val(fields, back_field, { "Back", "Verso" })
-        count = count + M.extract_front_vocab(front_val, back_val, known_words, M.known_senses)
+        return
     end
-    return count
+
+    local front_val = resolve_field_val(fields, front_field, { "Front", "Frente" })
+    if not front_val then
+        for _, f_data in pairs(fields) do front_val = f_data.value; break end
+    end
+    if not front_val or front_val == "" then return end
+
+    local back_val = resolve_field_val(fields, back_field, { "Back", "Verso" })
+    local meaning = back_val and matcher.extract_meaning_from_back(back_val) or ""
+    for _, tag in ipairs({ "<span[^>]*>(.-)</span>", "<b[^>]*>(.-)</b>" }) do
+        for hl in front_val:gmatch(tag) do
+            local hn = cleaner.normalize_item(cleaner.remove_media_refs(cleaner.remove_html_and_tags(hl)))
+            if hn ~= "" and not hn:find("%d") then
+                vocab.add_target(hn)
+                if meaning ~= "" then vocab.add_sense(hn, meaning) end
+            end
+        end
+    end
+    local clean_front = cleaner.remove_media_refs(cleaner.remove_html_and_tags(front_val))
+    for _, w in ipairs(cleaner.extract_words(clean_front)) do vocab.add_context_word(w) end
 end
 
-local function fetch_vocabulary_by_query(query, front_field, back_field)
-    local note_ids, err = M.request("findNotes", { query = query }, 10)
-    if err or not note_ids then return nil, err or "Nenhuma nota encontrada" end
-    if #note_ids == 0 then return {}, nil end
+local function fetch_notes_batch_with_retry(batch)
+    local notes_info, err = M.request("notesInfo", { notes = batch }, 15)
+    if notes_info then return notes_info, nil end
+    msg.warn("Retry em lote de notesInfo: " .. tostring(err))
+    return M.request("notesInfo", { notes = batch }, 15)
+end
 
-    local words = {}
-    local batch_size = 500
+function M.fetch_vocabulary_by_query(query, front_field, back_field, reset_all)
+    local note_ids, err = M.request("findNotes", { query = query }, 12)
+    if err or not note_ids then return nil, err or "Nenhuma nota encontrada" end
+
+    if reset_all then vocab.reset(); vocab.senses = {} end
+    if #note_ids == 0 then return { partial = false, failed_batches = 0, total = 0 }, nil end
+
+    local batch_size, failed_batches = 200, 0
     for i = 1, #note_ids, batch_size do
         local batch = {}
         for j = i, math.min(i + batch_size - 1, #note_ids) do table.insert(batch, note_ids[j]) end
-        local notes_info, batch_err = M.request("notesInfo", { notes = batch }, 15)
+        local notes_info, b_err = fetch_notes_batch_with_retry(batch)
         if notes_info then
-            extract_words_from_notes(notes_info, words, front_field, back_field)
+            for _, note in ipairs(notes_info) do M.extract_note_vocab(note, front_field, back_field) end
         else
-            msg.warn("Lote de notesInfo falhou: " .. tostring(batch_err))
+            failed_batches = failed_batches + 1
+            msg.error("Lote notesInfo falhou apos retry: " .. tostring(b_err))
         end
     end
-    return words, nil
+    return { partial = (failed_batches > 0), failed_batches = failed_batches, total = #note_ids }, nil
 end
 
 function M.fetch_deck_vocabulary(deck_name, front_field, back_field)
-    M.known_senses = {}
-    return fetch_vocabulary_by_query('deck:"' .. deck_name .. '"', front_field, back_field)
+    return M.fetch_vocabulary_by_query('deck:"' .. deck_name .. '"', front_field, back_field, true)
 end
 
-function M.fetch_incremental_vocabulary(deck_name, days_back, front_field, back_field)
+function M.sync_daily(deck_name, days_back, meta_path, vocab_v2_path, senses_v2_path, front_field, back_field, fs_mod)
+    local meta = fs_mod.read_json(meta_path) or {}
+    if meta.last_sync_date == os.date("%Y-%m-%d") then return nil, "already_synced" end
+    if not M.check_status() then return nil, "anki_offline" end
+
+    local before_targets = 0; for _ in pairs(vocab.targets) do before_targets = before_targets + 1 end
     local days = tonumber(days_back) or 7
     local query = string.format('deck:"%s" (added:%d or edited:%d)', deck_name, days, days)
-    return fetch_vocabulary_by_query(query, front_field, back_field)
+    local res, err = M.fetch_vocabulary_by_query(query, front_field, back_field, false)
+    if not res then return nil, err end
+    if res.partial then return nil, string.format("partial_sync:%d", res.failed_batches) end
+
+    vocab.save(vocab_v2_path, senses_v2_path)
+    meta.last_sync_date = os.date("%Y-%m-%d"); meta.timestamp = os.time()
+    fs_mod.write_json(meta_path, meta)
+
+    local after_targets = 0; for _ in pairs(vocab.targets) do after_targets = after_targets + 1 end
+    return math.max(0, after_targets - before_targets), nil
 end
 
 function M.load_from_tsv(tsv_path)
     local f = io.open(tsv_path, "r")
-    if not f then return nil, "Nao foi possivel abrir TSV: " .. tostring(tsv_path) end
-    local known_words, lines_read = {}, 0
+    if not f then return false, "Nao foi possivel abrir TSV: " .. tostring(tsv_path) end
+    vocab.reset()
     for line in f:lines() do
         if not line:match("^#") and line:match("%S") then
             local front, back = line:match("^([^\t]+)\t?(.*)$")
             if front then
-                M.extract_front_vocab(front, back, known_words, nil)
-                lines_read = lines_read + 1
+                M.extract_note_vocab({ fields = { Front = { value = front }, Back = { value = back or "" } } }, "Front", "Back")
             end
         end
     end
     f:close()
-    return known_words, lines_read
-end
-
-function M.save_cache(cache_path, known_words)
-    local word_list = {}
-    for w, _ in pairs(known_words) do table.insert(word_list, w) end
-    return fs.write_json(cache_path, word_list)
-end
-
-function M.load_cache(cache_path)
-    local list = fs.read_json(cache_path)
-    if not list then return nil end
-    local known_words = {}
-    for _, w in ipairs(list) do known_words[w] = true end
-    return known_words
-end
-
-function M.save_senses_cache(cache_path, senses)
-    if not cache_path or cache_path == "" then return false end
-    return fs.write_json(cache_path, senses or {})
-end
-
-function M.load_senses_cache(cache_path)
-    if not cache_path or cache_path == "" then return {} end
-    return fs.read_json(cache_path) or {}
-end
-
-function M.get_last_sync_date(meta_path)
-    local data = fs.read_json(meta_path)
-    return data and data.last_sync_date or nil
-end
-
-function M.save_last_sync_date(meta_path, date_str)
-    local meta = fs.read_json(meta_path) or {}
-    meta.last_sync_date = date_str or os.date("%Y-%m-%d")
-    meta.timestamp = os.time()
-    return fs.write_json(meta_path, meta)
-end
-
-function M.is_synced_today(meta_path)
-    return M.get_last_sync_date(meta_path) == os.date("%Y-%m-%d")
-end
-
-function M.sync_daily(deck_name, days_back, meta_path, known_words, cache_path, front_field, senses_path, back_field)
-    if M.is_synced_today(meta_path) then return nil, "already_synced" end
-    if not M.check_status() then return nil, "anki_offline" end
-
-    local inc_words, err = M.fetch_incremental_vocabulary(deck_name, days_back, front_field, back_field)
-    if not inc_words then return nil, err end
-
-    local added = 0
-    for w, _ in pairs(inc_words) do
-        if not known_words[w] then known_words[w] = true; added = added + 1 end
-    end
-
-    M.save_last_sync_date(meta_path)
-    if added > 0 then M.save_cache(cache_path, known_words) end
-    if senses_path then M.save_senses_cache(senses_path, M.known_senses) end
-    return added, nil
+    return true, nil
 end
 
 return M

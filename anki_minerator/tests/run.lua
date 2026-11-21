@@ -28,7 +28,10 @@ local suites = {
     "test_classifier_cache",
     "test_proc_http",
     "test_config_fs",
-    "test_jobs"
+    "test_jobs",
+    "test_notetype",
+    "test_card_gemini",
+    "test_vocab_anki"
 }
 
 for _, name in ipairs(suites) do
