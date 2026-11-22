@@ -13,7 +13,7 @@ local vocab = require("minerator_vocab")
 
 local M = {}
 
-local function commit_vocab_after_mine(job, ai_data, opts, paths)
+local function commit_vocab_after_mine(job, ai_data, opts, paths, analyzer_mod)
     if job.kind ~= "sentence" then
         vocab.add_target(job.target)
         if job.canonical and job.canonical ~= job.target then vocab.add_target(job.canonical) end
@@ -23,6 +23,7 @@ local function commit_vocab_after_mine(job, ai_data, opts, paths)
         end
         vocab.save(paths.vocab_v2, paths.senses_v2)
         vocab.sync_to_classifier(classifier, opts.context_words_as_known)
+        if analyzer_mod then analyzer_mod.rebuild_multiwords(classifier.known_words, classifier.manual_known) end
     end
 end
 
@@ -83,7 +84,7 @@ function M.create_job(cue, candidate)
     }, nil
 end
 
-function M.run_job(job, pending_after, opts, paths, on_vocab_updated)
+function M.run_job(job, pending_after, opts, paths, on_vocab_updated, analyzer_mod)
     local is_dup, dup_msg = check_before_media(job, opts)
     if is_dup then
         os.remove(job.temp_snap)
@@ -94,13 +95,17 @@ function M.run_job(job, pending_after, opts, paths, on_vocab_updated)
     local q_sfx = (pending_after and pending_after > 0) and string.format(" (%d na fila)", pending_after) or ""
     mp.osd_message(string.format("[AnkiMinerator] Minerando '%s'...%s", job.label, q_sfx), 2.5)
 
-    local temp_audio, audio_filename = media.get_temp_filepath("mp3")
-    local audio_ok, audio_err = media.extract_audio(job.video_path, job.cue.start, job.cue.finish, temp_audio)
+    local ext = (opts.audio_format == "opus") and "opus" or "mp3"
+    local temp_audio, audio_filename = media.get_temp_filepath(ext)
+    local audio_ok, audio_err = media.extract_audio(job.video_path, job.cue.start, job.cue.finish, temp_audio, {
+        audio_format = opts.audio_format, audio_normalize = opts.audio_normalize
+    })
     if not audio_ok then
         os.remove(job.temp_snap)
         mp.osd_message("[AnkiMinerator] Erro ao extrair audio: " .. tostring(audio_err), 4)
         return false
     end
+    job.temp_snap = media.resize_screenshot(job.temp_snap, opts.image_max_height, opts.image_quality)
 
     local api_key = gemini.resolve_api_key(opts.gemini_api_key)
     local ai_data, ai_err = gemini.generate_card_structured(job.target, job.cue.text, api_key, {
@@ -116,7 +121,7 @@ function M.run_job(job, pending_after, opts, paths, on_vocab_updated)
         return false
     end
 
-    commit_vocab_after_mine(job, ai_data, opts, paths)
+    commit_vocab_after_mine(job, ai_data, opts, paths, analyzer_mod)
     local msg_ok = ai_data and string.format("[AnkiMinerator] Card #%s criado [%s]!", tostring(note_id), job.label)
         or string.format("[AnkiMinerator] Card #%s criado (IA falhou: %s)", tostring(note_id), tostring(ai_err))
     mp.osd_message(msg_ok, ai_data and 3.5 or 6)

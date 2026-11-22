@@ -30,6 +30,11 @@ M.DEFAULTS = {
     note_format = "minerator",
     minerator_model_name = "AnkiMinerator",
     context_words_as_known = true,
+    strict_cue_matching = true,
+    audio_format = "mp3",
+    audio_normalize = false,
+    image_max_height = 480,
+    image_quality = 80,
     -- Atalhos configuraveis
     key_mine = "m",
     key_mine_direct = "Ctrl+m",

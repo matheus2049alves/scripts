@@ -113,12 +113,11 @@ local function match_phrasal_verb(lower_text, text, words)
 
     for _, vform in ipairs(verb_forms) do
         local esc_v = vform:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
-        -- Contíguo (ex: looked up) ou separável por 1 a 3 palavras (ex: looked it up, get the hell out)
+        -- Contiguo (ex: looked up) ou separavel por 1 a 2 palavras (ex: looked it up)
         local patterns = {
             "%f[%a]" .. esc_v .. "%s+" .. esc_part .. "%f[%A]",
             "%f[%a]" .. esc_v .. "%s+[%w']+%s+" .. esc_part .. "%f[%A]",
-            "%f[%a]" .. esc_v .. "%s+[%w']+%s+[%w']+%s+" .. esc_part .. "%f[%A]",
-            "%f[%a]" .. esc_v .. "%s+[%w']+%s+[%w']+%s+[%w']+%s+" .. esc_part .. "%f[%A]"
+            "%f[%a]" .. esc_v .. "%s+[%w']+%s+[%w']+%s+" .. esc_part .. "%f[%A]"
         }
         for _, pat in ipairs(patterns) do
             local s, e = lower_text:find(pat)

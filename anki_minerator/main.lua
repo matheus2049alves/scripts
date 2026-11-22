@@ -10,7 +10,6 @@ local script_dir = mp.get_script_directory() or "c:/mpv/portable_config/scripts/
 package.path = script_dir .. "/?.lua;" .. package.path
 
 local config = require("minerator_config")
-local cleaner = require("minerator_cleaner")
 local classifier = require("minerator_classifier")
 local anki = require("minerator_anki")
 local media = require("minerator_media")
@@ -21,6 +20,7 @@ local proc = require("minerator_proc")
 local jobs = require("minerator_jobs")
 local miner = require("minerator_miner")
 local vocab = require("minerator_vocab")
+local overlay_mod = require("minerator_overlay")
 local fs = require("minerator_fs")
 
 local opts = config.load(script_dir)
@@ -38,59 +38,42 @@ local paths = {
     sync_meta = utils.join_path(script_dir, "sync_meta.json")
 }
 
-local overlay = mp.create_osd_overlay("ass-events")
-local last_cue = nil
 local needs_full_sync = migration.run_if_needed(script_dir, paths.vocab_legacy, paths.senses_legacy, paths.sync_meta)
+
+local function sync_vocab_state()
+    vocab.sync_to_classifier(classifier, opts.context_words_as_known)
+    analyzer.rebuild_multiwords(classifier.known_words, classifier.manual_known)
+end
 
 local function init_vocabulary()
     classifier.load_manual_cache(paths.manual_cache)
     local loaded = vocab.load(paths.vocab_v2, paths.vocab_legacy, paths.senses_v2, paths.senses_legacy)
-    if loaded then
-        vocab.sync_to_classifier(classifier, opts.context_words_as_known)
-        return
-    end
+    if loaded then sync_vocab_state(); return end
     if opts.tsv_fallback_path and opts.tsv_fallback_path ~= "" and anki.load_from_tsv(opts.tsv_fallback_path) then
         vocab.save(paths.vocab_v2, paths.senses_v2)
-        vocab.sync_to_classifier(classifier, opts.context_words_as_known)
+        sync_vocab_state()
     end
 end
 
-local function update_sub_overlay(raw_sub)
-    if not opts.color_enabled or not raw_sub or raw_sub == "" then
-        overlay:remove()
-        if not opts.color_enabled then mp.set_property_bool("sub-visibility", true) end
-        return
-    end
-    local clean_text = cleaner.clean_cue_text(raw_sub)
-    if clean_text == "" then overlay:remove(); return end
-
-    local cur_time = mp.get_property_number("time-pos") or 0
-    last_cue = {
-        text = clean_text,
-        start = mp.get_property_number("sub-start") or math.max(0, cur_time - 1.5),
-        finish = mp.get_property_number("sub-end") or (cur_time + 1.5),
-        time = cur_time
-    }
-    mp.set_property_bool("sub-visibility", false)
-    local exprs = analyzer.find_expressions_in_sentence(clean_text, classifier.known_words, classifier.manual_known)
-    overlay.data = classifier.format_ass_line(clean_text, opts.font_size, exprs)
-    overlay:update()
+local function refresh_overlay()
+    overlay_mod.refresh(opts, analyzer)
 end
 
 local function enqueue_mining(cue, candidate)
     local job, err = miner.create_job(cue, candidate)
     if not job then mp.osd_message("[AnkiMinerator] " .. tostring(err), 2.5); return end
     jobs.enqueue(job, function(j, pending)
-        miner.run_job(j, pending, opts, paths, function()
-            if last_cue then update_sub_overlay(last_cue.text) end
-        end)
+        miner.run_job(j, pending, opts, paths, refresh_overlay, analyzer)
     end)
 end
 
 local function open_mining_selector(direct)
+    local last_cue = overlay_mod.last_cue
     if not last_cue or not last_cue.text then mp.osd_message("[AnkiMinerator] Nenhuma legenda ativa", 2); return end
     local cue_snap = { text = last_cue.text, start = last_cue.start, finish = last_cue.finish }
-    local exprs = analyzer.find_expressions_in_sentence(cue_snap.text, classifier.known_words, classifier.manual_known)
+    local exprs = analyzer.find_expressions_in_sentence(
+        cue_snap.text, classifier.known_words, classifier.manual_known, cue_snap.start, opts.strict_cue_matching
+    )
     local candidates = selector.extract_candidates(cue_snap.text, classifier.known_words, exprs)
 
     if direct or (#candidates == 2 and candidates[1].type ~= "sentence") then
@@ -104,7 +87,7 @@ end
 
 local function perform_full_reload(silent)
     if not silent then mp.osd_message("[AnkiMinerator] Sincronizando com AnkiConnect...", 1.5) end
-    local res, err = anki.fetch_deck_vocabulary(opts.deck_name, opts.front_field, opts.back_field)
+    local res = anki.fetch_deck_vocabulary(opts.deck_name, opts.front_field, opts.back_field)
     if not res then
         init_vocabulary()
         if not silent then mp.osd_message("[AnkiMinerator] Anki offline. Vocabulario local mantido", 3) end
@@ -116,10 +99,10 @@ local function perform_full_reload(silent)
         return
     end
     vocab.save(paths.vocab_v2, paths.senses_v2)
-    vocab.sync_to_classifier(classifier, opts.context_words_as_known)
+    sync_vocab_state()
     migration.clear_full_sync_flag(paths.sync_meta); needs_full_sync = false
     mp.osd_message(string.format("[AnkiMinerator] Vocabulario atualizado: %d termos!", vocab.count_known(opts.context_words_as_known)), 3)
-    if last_cue then update_sub_overlay(last_cue.text) end
+    refresh_overlay()
 end
 
 local function try_daily_sync()
@@ -132,9 +115,9 @@ local function try_daily_sync()
         local count, serr = anki.sync_daily(opts.deck_name, opts.auto_sync_days_back, paths.sync_meta,
             paths.vocab_v2, paths.senses_v2, opts.front_field, opts.back_field, fs)
         if count and count > 0 then
-            vocab.sync_to_classifier(classifier, opts.context_words_as_known)
+            sync_vocab_state()
             mp.osd_message(string.format("[AnkiMinerator] Sync diario: +%d novos termos!", count), 3.5)
-            if last_cue then update_sub_overlay(last_cue.text) end
+            refresh_overlay()
         elseif serr and serr:match("^partial_sync:") then
             mp.osd_message("[AnkiMinerator] Sync diario parcial; cache anterior mantido", 4)
         end
@@ -142,17 +125,20 @@ local function try_daily_sync()
 end
 
 local function trigger_expression_analysis()
+    if analyzer.cancel() then
+        mp.osd_message("[AnkiMinerator] Cancelando analise de expressoes...", 2.5); return
+    end
     local vp = mp.get_property("path")
     if not vp then mp.osd_message("[AnkiMinerator] Nenhum video aberto", 3); return end
     proc.spawn(function()
         mp.osd_message("[AnkiMinerator] Localizando legenda do video...", 2)
         local ok, err = analyzer.analyze_video_subtitles(vp, nil, opts.gemini_api_key, opts.gemini_model,
-            function(c, t, f) mp.osd_message(string.format("[AnkiMinerator] Analisando: %d/%d (%d)...", c, t, f or 0), 15) end,
-            function(tot, errs)
+            function(c, t, f) mp.osd_message(string.format("[AnkiMinerator] Analisando: %d/%d lotes (%d expr)...", c, t, f or 0), 15) end,
+            function(tot, errs, cancelled)
+                if cancelled then mp.osd_message("[AnkiMinerator] Analise cancelada.", 3); return end
                 local m = (tot > 0) and string.format("[AnkiMinerator] Analise concluida! %d expressoes.", tot)
                     or string.format("[AnkiMinerator] Analise finalizada. 0 expressoes (Erros: %d)", errs or 0)
-                mp.osd_message(m, 5)
-                if last_cue then update_sub_overlay(last_cue.text) end
+                mp.osd_message(m, 5); refresh_overlay()
             end)
         if not ok then mp.osd_message("[AnkiMinerator] Falha: " .. tostring(err), 6) end
     end)
@@ -163,7 +149,10 @@ mp.register_event("file-loaded", function()
     local vp = mp.get_property("path"); if vp then analyzer.load_cached_expressions(vp) end
     try_daily_sync()
 end)
-mp.observe_property("sub-text", "string", function(_, val) update_sub_overlay(val) end)
+mp.observe_property("sub-text", "string", function(_, val) overlay_mod.update(val, opts, analyzer) end)
+mp.observe_property("sub-visibility", "bool", function(_, val) overlay_mod.on_sub_visibility_change(val) end)
+mp.observe_property("sub-pos", "number", refresh_overlay)
+mp.observe_property("sub-scale", "number", refresh_overlay)
 
 config.bind_keys(opts, {
     key_mine = function() try_daily_sync(); open_mining_selector(false) end,
@@ -172,15 +161,20 @@ config.bind_keys(opts, {
     key_toggle_color = function()
         opts.color_enabled = not opts.color_enabled
         mp.osd_message("[AnkiMinerator] Legenda Colorida: " .. (opts.color_enabled and "Ativada" or "Desativada"), 2)
-        update_sub_overlay(mp.get_property("sub-text"))
+        overlay_mod.update(mp.get_property("sub-text"), opts, analyzer)
     end,
     key_reload_vocab = function() proc.spawn(function() perform_full_reload(false) end) end,
     key_mark_known = function()
+        local last_cue = overlay_mod.last_cue
         if not last_cue or not last_cue.text then mp.osd_message("[AnkiMinerator] Nenhuma legenda ativa", 2); return end
-        selector.open_known_menu(last_cue.text, classifier, analyzer, paths.manual_cache, function() update_sub_overlay(last_cue.text) end)
+        selector.open_known_menu(last_cue.text, classifier, analyzer, paths.manual_cache, function()
+            analyzer.rebuild_multiwords(classifier.known_words, classifier.manual_known)
+            refresh_overlay()
+        end)
     end,
     key_postpone = function()
-        if last_cue then classifier.mark_sentence_as_postponed(last_cue.text); update_sub_overlay(last_cue.text) end
+        local last_cue = overlay_mod.last_cue
+        if last_cue then classifier.mark_sentence_as_postponed(last_cue.text); refresh_overlay() end
     end
 })
 msg.info("AnkiMinerator carregado")
