@@ -69,6 +69,7 @@ end
 function M.sync_to_classifier(classifier, context_as_known)
     classifier.known_words = M.build_known_set(context_as_known)
     classifier.known_senses = M.senses
+    if classifier.rebuild_lemma_index then classifier.rebuild_lemma_index() end
 end
 
 function M.save(vocab_v2_path, senses_path)

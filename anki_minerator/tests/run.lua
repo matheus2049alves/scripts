@@ -33,7 +33,10 @@ local suites = {
     "test_card_gemini",
     "test_vocab_anki",
     "test_subparser",
-    "test_f4_media_overlay"
+    "test_f4_media_overlay",
+    "test_lemma",
+    "test_embeddings",
+    "test_f5_ux"
 }
 
 for _, name in ipairs(suites) do

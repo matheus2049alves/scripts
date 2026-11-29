@@ -35,6 +35,10 @@ M.DEFAULTS = {
     audio_normalize = false,
     image_max_height = 480,
     image_quality = 80,
+    lemmatize = true,
+    gemini_embedding_model = "gemini-embedding-001",
+    sense_similarity_threshold = 0.78,
+    preview_before_add = true,
     -- Atalhos configuraveis
     key_mine = "m",
     key_mine_direct = "Ctrl+m",
@@ -42,7 +46,8 @@ M.DEFAULTS = {
     key_toggle_color = "c",
     key_reload_vocab = "Ctrl+Shift+r",
     key_mark_known = "Ctrl+Shift+k",
-    key_postpone = "Ctrl+Shift+p"
+    key_postpone = "Ctrl+Shift+p",
+    key_undo = "Ctrl+z"
 }
 
 function M.copy_defaults()
@@ -114,7 +119,8 @@ local BIND_MAP = {
     { opt = "key_toggle_color", name = "minerator-toggle-color" },
     { opt = "key_reload_vocab", name = "minerator-reload-vocab" },
     { opt = "key_mark_known",   name = "minerator-mark-known" },
-    { opt = "key_postpone",     name = "minerator-mark-postponed" }
+    { opt = "key_postpone",     name = "minerator-mark-postponed" },
+    { opt = "key_undo",         name = "minerator-undo-last" }
 }
 
 function M.bind_keys(opts, handlers)

@@ -1,6 +1,8 @@
 -- minerator_matcher.lua
 -- Reconhecimento de expressões, flexões verbais, separáveis e comparador semântico de polissemia
 
+local lemma = require("minerator_lemma")
+
 local M = {}
 
 M.PARTICLES = {
@@ -12,97 +14,9 @@ M.PARTICLES = {
     ["into"] = true, ["onto"] = true
 }
 
-M.IRREGULAR_FORMS = {
-    ["go"] = { "goes", "went", "gone", "going" },
-    ["get"] = { "gets", "got", "gotten", "getting" },
-    ["give"] = { "gives", "gave", "given", "giving" },
-    ["take"] = { "takes", "took", "taken", "taking" },
-    ["make"] = { "makes", "made", "making" },
-    ["come"] = { "comes", "came", "coming" },
-    ["run"] = { "runs", "ran", "running" },
-    ["put"] = { "puts", "putting" },
-    ["set"] = { "sets", "setting" },
-    ["bring"] = { "brings", "brought", "bringing" },
-    ["stand"] = { "stands", "stood", "standing" },
-    ["grow"] = { "grows", "grew", "grown", "growing" },
-    ["break"] = { "breaks", "broke", "broken", "breaking" },
-    ["keep"] = { "keeps", "kept", "keeping" },
-    ["hold"] = { "holds", "held", "holding" },
-    ["find"] = { "finds", "found", "finding" },
-    ["fall"] = { "falls", "fell", "fallen", "falling" },
-    ["cut"] = { "cuts", "cutting" },
-    ["blow"] = { "blows", "blew", "blown", "blowing" },
-    ["catch"] = { "catches", "caught", "catching" },
-    ["hang"] = { "hangs", "hung", "hanging" },
-    ["show"] = { "shows", "showed", "shown", "showing" },
-    ["throw"] = { "throws", "threw", "thrown", "throwing" },
-    ["wake"] = { "wakes", "woke", "woken", "waking" },
-    ["write"] = { "writes", "wrote", "written", "writing" },
-    ["speak"] = { "speaks", "spoke", "spoken", "speaking" },
-    ["tear"] = { "tears", "tore", "torn", "tearing" },
-    ["wear"] = { "wears", "wore", "worn", "wearing" },
-    ["pay"] = { "pays", "paid", "paying" },
-    ["send"] = { "sends", "sent", "sending" },
-    ["leave"] = { "leaves", "left", "leaving" },
-    ["tell"] = { "tells", "told", "telling" },
-    ["build"] = { "builds", "built", "building" },
-    ["stick"] = { "sticks", "stuck", "sticking" },
-    ["shut"] = { "shuts", "shutting" },
-    ["let"] = { "lets", "letting" },
-    ["see"] = { "sees", "saw", "seen", "seeing" },
-    ["hear"] = { "hears", "heard", "hearing" },
-    ["feel"] = { "feels", "felt", "feeling" },
-    ["drive"] = { "drives", "drove", "driven", "driving" },
-    ["draw"] = { "draws", "drew", "drawn", "drawing" },
-    ["shake"] = { "shakes", "shook", "shaken", "shaking" },
-    ["wind"] = { "winds", "wound", "winding" },
-    ["have"] = { "has", "had", "having" },
-    ["lead"] = { "leads", "led", "leading" },
-    ["light"] = { "lights", "lit", "lighted", "lighting" }
-}
-
-M.REVERSE_IRREGULAR = {}
-for base, forms in pairs(M.IRREGULAR_FORMS) do
-    for _, form in ipairs(forms) do M.REVERSE_IRREGULAR[form] = base end
-end
-
-function M.get_verb_forms(verb)
-    if not verb or verb == "" then return {} end
-    local v = verb:lower()
-    local set = { [v] = true }
-
-    if M.IRREGULAR_FORMS[v] then
-        for _, f in ipairs(M.IRREGULAR_FORMS[v]) do set[f] = true end
-    elseif M.REVERSE_IRREGULAR[v] then
-        local base = M.REVERSE_IRREGULAR[v]
-        set[base] = true
-        if M.IRREGULAR_FORMS[base] then for _, f in ipairs(M.IRREGULAR_FORMS[base]) do set[f] = true end end
-    else
-        if v:match("e$") then
-            local stem = v:sub(1, -2)
-            set[v .. "s"] = true; set[v .. "d"] = true; set[stem .. "ing"] = true
-        elseif v:match("[^aeiou]y$") then
-            local stem = v:sub(1, -2)
-            set[stem .. "ies"] = true; set[stem .. "ied"] = true; set[v .. "ing"] = true
-        elseif v:match("ed$") then
-            local stem = v:sub(1, -3)
-            set[stem] = true; set[stem .. "s"] = true; set[stem .. "ing"] = true; set[stem .. "e"] = true
-        elseif v:match("ing$") then
-            local stem = v:sub(1, -4)
-            set[stem] = true; set[stem .. "s"] = true; set[stem .. "ed"] = true; set[stem .. "e"] = true
-        else
-            set[v .. "s"] = true; set[v .. "es"] = true; set[v .. "ed"] = true; set[v .. "ing"] = true
-            if v:match("[aeiou][b-df-hj-np-tv-z]$") and #v <= 5 then
-                local last = v:sub(-1)
-                set[v .. last .. "ed"] = true; set[v .. last .. "ing"] = true
-            end
-        end
-    end
-
-    local list = {}
-    for f, _ in pairs(set) do table.insert(list, f) end
-    return list
-end
+M.IRREGULAR_FORMS = lemma.IRREGULAR_FORMS
+M.REVERSE_IRREGULAR = lemma.REVERSE_IRREGULAR
+M.get_verb_forms = lemma.get_verb_forms
 
 local function match_phrasal_verb(lower_text, text, words)
     local verb, particle = words[1], words[2]

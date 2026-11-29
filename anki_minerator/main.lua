@@ -21,10 +21,12 @@ local jobs = require("minerator_jobs")
 local miner = require("minerator_miner")
 local vocab = require("minerator_vocab")
 local overlay_mod = require("minerator_overlay")
+local history = require("minerator_history")
 local fs = require("minerator_fs")
 
 local opts = config.load(script_dir)
 anki.anki_url = opts.anki_url
+classifier.lemmatize = opts.lemmatize
 media.ffmpeg_path, analyzer.ffmpeg_path = opts.ffmpeg_path, opts.ffmpeg_path
 media.audio_padding_start, media.audio_padding_end = opts.audio_padding_start, opts.audio_padding_end
 
@@ -74,7 +76,9 @@ local function open_mining_selector(direct)
     local exprs = analyzer.find_expressions_in_sentence(
         cue_snap.text, classifier.known_words, classifier.manual_known, cue_snap.start, opts.strict_cue_matching
     )
-    local candidates = selector.extract_candidates(cue_snap.text, classifier.known_words, exprs)
+    local candidates = selector.extract_candidates(
+        cue_snap.text, classifier.known_words, exprs, nil, classifier.is_word_known
+    )
 
     if direct or (#candidates == 2 and candidates[1].type ~= "sentence") then
         enqueue_mining(cue_snap, candidates[1]); return
@@ -139,13 +143,14 @@ local function trigger_expression_analysis()
                 local m = (tot > 0) and string.format("[AnkiMinerator] Analise concluida! %d expressoes.", tot)
                     or string.format("[AnkiMinerator] Analise finalizada. 0 expressoes (Erros: %d)", errs or 0)
                 mp.osd_message(m, 5); refresh_overlay()
-            end)
+            end, opts)
         if not ok then mp.osd_message("[AnkiMinerator] Falha: " .. tostring(err), 6) end
     end)
 end
 
 init_vocabulary(); try_daily_sync()
 mp.register_event("file-loaded", function()
+    history.cues = {}; analyzer.active_cues = {}
     local vp = mp.get_property("path"); if vp then analyzer.load_cached_expressions(vp) end
     try_daily_sync()
 end)
@@ -169,12 +174,16 @@ config.bind_keys(opts, {
         if not last_cue or not last_cue.text then mp.osd_message("[AnkiMinerator] Nenhuma legenda ativa", 2); return end
         selector.open_known_menu(last_cue.text, classifier, analyzer, paths.manual_cache, function()
             analyzer.rebuild_multiwords(classifier.known_words, classifier.manual_known)
+            classifier.rebuild_lemma_index()
             refresh_overlay()
         end)
     end,
     key_postpone = function()
         local last_cue = overlay_mod.last_cue
         if last_cue then classifier.mark_sentence_as_postponed(last_cue.text); refresh_overlay() end
+    end,
+    key_undo = function()
+        proc.spawn(function() history.undo_last(anki, vocab, classifier, paths, opts, refresh_overlay) end)
     end
 })
 msg.info("AnkiMinerator carregado")

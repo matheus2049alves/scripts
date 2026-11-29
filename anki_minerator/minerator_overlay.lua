@@ -4,6 +4,7 @@
 local mp = require("mp")
 local cleaner = require("minerator_cleaner")
 local classifier = require("minerator_classifier")
+local history = require("minerator_history")
 
 local M = {}
 
@@ -84,6 +85,7 @@ function M.update(raw_sub, opts, analyzer)
         finish = mp.get_property_number("sub-end") or (cur_time + 1.5),
         time = cur_time
     }
+    history.push_cue(M.last_cue)
     M.render_cue(M.last_cue, opts, analyzer)
 end
 

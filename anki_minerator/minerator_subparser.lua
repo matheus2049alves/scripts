@@ -1,7 +1,11 @@
 -- minerator_subparser.lua
 -- Parser unificado de legendas SRT, VTT e ASS agrupado por cue (com timestamps)
 
+local mp = require("mp")
 local cleaner = require("minerator_cleaner")
+local media = require("minerator_media")
+local proc = require("minerator_proc")
+local fs = require("minerator_fs")
 
 local M = {}
 
@@ -114,6 +118,63 @@ function M.parse(content, ext_hint)
         return M.parse_ass(content)
     end
     return M.parse_srt_vtt(content)
+end
+
+function M.get_selected_sub_track()
+    local tracks = mp.get_property_native("track-list") or {}
+    local internal_idx = 0
+    for _, tr in ipairs(tracks) do
+        if tr.type == "sub" then
+            if tr.selected then tr._internal_idx = internal_idx; return tr end
+            if not tr.external then internal_idx = internal_idx + 1 end
+        end
+    end
+    return nil
+end
+
+function M.extract_embedded_sub(video_path, track)
+    local ffmpeg_bin = media.find_ffmpeg()
+    if not ffmpeg_bin then return nil, "ffmpeg_missing" end
+
+    local is_ass = track and (track.codec == "ass" or track.codec == "ssa")
+    local ext = is_ass and "ass" or "srt"
+    local map_spec = (track and track["ff-index"] ~= nil)
+        and ("0:" .. tostring(track["ff-index"]))
+        or ("0:s:" .. tostring((track and track._internal_idx) or 0))
+
+    local temp_sub = fs.temp_filepath("minerator_sub", ext)
+    local res = proc.await_subprocess({
+        ffmpeg_bin, "-y", "-i", video_path, "-map", map_spec, "-c:s", ext, temp_sub
+    }, 30)
+
+    if not res or res.status ~= 0 then
+        return nil, "Falha na extracao da trilha com FFmpeg: " .. tostring(res and (res.stderr or res.error_string))
+    end
+    local content = fs.read_text(temp_sub)
+    if content and #content > 20 then return temp_sub, nil, true end
+    os.remove(temp_sub)
+    return nil, "A trilha extraida esta vazia (pode ser legenda de imagem PGS/VobSub)"
+end
+
+function M.find_subtitle_source(video_path)
+    local sel = M.get_selected_sub_track()
+    if sel then
+        if sel["external-filename"] and fs.read_text(sel["external-filename"]) then
+            return sel["external-filename"], nil, false, sel
+        end
+        if not sel.external then
+            local ex, err, is_tmp = M.extract_embedded_sub(video_path, sel)
+            return ex, err, is_tmp, sel
+        end
+    end
+    if video_path then
+        local base = video_path:gsub("%.[^.]+$", "")
+        for _, ext in ipairs({ ".srt", ".en.srt", ".eng.srt", ".ass", ".en.ass", ".vtt" }) do
+            local cand = base .. ext
+            if fs.read_text(cand) then return cand, nil, false, sel end
+        end
+    end
+    return nil, "not_found", false, sel
 end
 
 return M

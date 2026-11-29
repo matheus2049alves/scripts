@@ -11,6 +11,8 @@ local proc = require("minerator_proc")
 local http = require("minerator_http")
 local fs = require("minerator_fs")
 local subparser = require("minerator_subparser")
+local embeddings = require("minerator_embeddings")
+local vocab = require("minerator_vocab")
 
 local M = {}
 
@@ -45,19 +47,11 @@ function M.cancel()
 end
 
 local function get_selected_sub_track()
-    local tracks = mp.get_property_native("track-list") or {}
-    local internal_idx = 0
-    for _, tr in ipairs(tracks) do
-        if tr.type == "sub" then
-            if tr.selected then
-                tr._internal_idx = internal_idx
-                return tr
-            end
-            if not tr.external then internal_idx = internal_idx + 1 end
-        end
-    end
-    return nil
+    return subparser.get_selected_sub_track()
 end
+
+M.find_subtitle_source = subparser.find_subtitle_source
+M.extract_embedded_sub = subparser.extract_embedded_sub
 
 function M.get_cache_filepath(video_path, track)
     if not video_path or video_path == "" then return nil end
@@ -90,53 +84,6 @@ function M.find_ffmpeg()
         media.ffmpeg_path = M.ffmpeg_path
     end
     return media.find_ffmpeg()
-end
-
-function M.extract_embedded_sub(video_path, track)
-    local ffmpeg_bin = M.find_ffmpeg()
-    if not ffmpeg_bin then return nil, "ffmpeg_missing" end
-
-    local is_ass = track and (track.codec == "ass" or track.codec == "ssa")
-    local ext = is_ass and "ass" or "srt"
-    local codec = is_ass and "ass" or "srt"
-    local map_spec = (track and track["ff-index"] ~= nil)
-        and ("0:" .. tostring(track["ff-index"]))
-        or ("0:s:" .. tostring((track and track._internal_idx) or 0))
-
-    local temp_sub = fs.temp_filepath("minerator_sub", ext)
-    local res = proc.await_subprocess({
-        ffmpeg_bin, "-y", "-i", video_path, "-map", map_spec, "-c:s", codec, temp_sub
-    }, 30)
-
-    if not res or res.status ~= 0 then
-        return nil, "Falha na extracao da trilha com FFmpeg: " .. tostring(res and (res.stderr or res.error_string))
-    end
-    local content = fs.read_text(temp_sub)
-    if content and #content > 20 then return temp_sub, nil, true end
-    os.remove(temp_sub)
-    return nil, "A trilha extraida esta vazia (pode ser legenda de imagem PGS/VobSub)"
-end
-
-function M.find_subtitle_source(video_path)
-    local sel = get_selected_sub_track()
-    if sel then
-        if sel["external-filename"] and fs.read_text(sel["external-filename"]) then
-            return sel["external-filename"], nil, false, sel
-        end
-        if not sel.external then
-            local ex, err, is_tmp = M.extract_embedded_sub(video_path, sel)
-            return ex, err, is_tmp, sel
-        end
-    end
-
-    if video_path then
-        local base = video_path:gsub("%.[^.]+$", "")
-        for _, ext in ipairs({ ".srt", ".en.srt", ".eng.srt", ".ass", ".en.ass", ".vtt" }) do
-            local cand = base .. ext
-            if fs.read_text(cand) then return cand, nil, false, sel end
-        end
-    end
-    return nil, "not_found", false, sel
 end
 
 local function build_batch_prompt(cues_chunk)
@@ -226,7 +173,24 @@ local function process_chunks_concurrent(chunks, resolved_key, model_name, on_pr
     return all_detected, error_count
 end
 
-function M.analyze_video_subtitles(video_path, srt_path, api_key, model_name, on_progress, on_complete)
+function M.get_next_cue(video_path, cur_finish)
+    if (#M.active_cues == 0) and video_path then
+        local src, _, is_tmp = M.find_subtitle_source(video_path)
+        if src then
+            local content = fs.read_text(src)
+            if is_tmp then os.remove(src) end
+            if content then M.active_cues = subparser.parse(content, src) end
+        end
+    end
+    for _, c in ipairs(M.active_cues or {}) do
+        if (c.start or 0) >= (cur_finish or 0) - 0.1 then
+            return c
+        end
+    end
+    return nil
+end
+
+function M.analyze_video_subtitles(video_path, srt_path, api_key, model_name, on_progress, on_complete, opts)
     if M.is_analyzing then return false, "Analise ja em andamento" end
     local resolved_key = gemini.resolve_api_key(api_key)
     if resolved_key == "" then return false, "Chave Gemini ausente" end
@@ -246,11 +210,12 @@ function M.analyze_video_subtitles(video_path, srt_path, api_key, model_name, on
     M.is_analyzing, M.cancel_requested = true, false
     local all_detected, error_count = process_chunks_concurrent(build_cue_chunks(cues, 40), resolved_key, model_name, on_progress)
 
-    M.is_analyzing = false
     if not M.cancel_requested then
+        embeddings.annotate_polysemy(all_detected, vocab.senses, vocab.targets, resolved_key, opts)
         M.active_expressions = all_detected
         M.save_cached_expressions(video_path, all_detected, sel_track)
     end
+    M.is_analyzing = false
     if on_complete then on_complete(#all_detected, error_count, M.cancel_requested) end
     return true, nil
 end

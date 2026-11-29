@@ -1,6 +1,6 @@
 # AnkiMinerator (mpv)
 
-Script Lua para `mpv` (Windows) voltado à mineração de sentenças e expressões para o Anki com legenda colorida (overlay ASS), detecção de expressões e phrasal verbs via Gemini AI, detecção de polissemia e extração de áudio/screenshot sem travar a reprodução.
+Script Lua para `mpv` (Windows) voltado à mineração de sentenças e expressões para o Anki com legenda colorida (overlay ASS), detecção de expressões e *phrasal verbs* via Gemini AI, lematização, polissemia semântica por embeddings, prévia interativa e extração de áudio/screenshot sem travar a reprodução.
 
 ## Requisitos
 
@@ -16,17 +16,30 @@ Todos os atalhos são configuráveis em `anki_minerator.conf` (ou via `input.con
 
 | Tecla | Binding | Ação |
 |---|---|---|
-| `m` | `minerator-open-menu` | Abre menu OSD de termos novos (`1–9` termo, `0` frase inteira) |
-| `Ctrl+m` | `minerator-mine-direct` | Minera o 1º candidato novo direto (sem menu) |
-| `Alt+a` | `minerator-analyze-subtitles` | Analisa a legenda inteira do vídeo com IA (expressões/polissemia) |
+| `m` | `minerator-open-menu` | Abre menu OSD paginado (`1–9` termo, `n/p` página, `0` frase inteira) |
+| `Ctrl+m` | `minerator-mine-direct` | Minera o 1º candidato novo direto (sem menu de seleção) |
+| `Alt+a` | `minerator-analyze-subtitles` | Analisa (ou cancela) a legenda do vídeo com IA e embeddings |
 | `c` | `minerator-toggle-color` | Liga/desliga a legenda colorida |
+| `v` | *(nativo mpv)* | Oculta/exibe a legenda junto com o toggle nativo do mpv |
 | `Ctrl+Shift+r` | `minerator-reload-vocab` | Ressincroniza todo o vocabulário com o AnkiConnect |
 | `Ctrl+Shift+k` | `minerator-mark-known` | Abre menu para marcar termos como "Já Sabia" |
 | `Ctrl+Shift+p` | `minerator-mark-postponed` | Marca palavras da legenda atual como "adiadas" nesta sessão |
+| `Ctrl+z` | `minerator-undo-last` | Desfaz o último card criado (confirmação em 2 toques, apaga no Anki e reverte cache) |
+
+### Atalhos na Prévia do Card (`preview_before_add=yes`)
+
+| Tecla | Ação |
+|---|---|
+| `Enter` | Enviar card ao Anki |
+| `t` | Editar o termo alvo e consultar novamente |
+| `r` | Regenerar resposta do Gemini |
+| `[` / `]` | Estender frase e áudio com a legenda anterior / próxima |
+| `e` | Enviar ao Anki e abrir no editor (`guiEditNote`) |
+| `Esc` / `q` | Cancelar mineração |
 
 ## Cores da Legenda
 
-- **Branco suave:** palavra conhecida ou funcional (*stopword*)
+- **Branco suave:** palavra conhecida (ou flexão lematizada) ou funcional (*stopword*)
 - **Âmbar:** palavra nova
 - **Menta (sublinhado):** expressão / *phrasal verb* / *collocation* nova
 - **Violeta (sublinhado):** expressão conhecida em um **novo sentido** (polissemia)

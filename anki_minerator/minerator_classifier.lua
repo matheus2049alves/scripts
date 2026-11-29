@@ -4,14 +4,17 @@
 local cleaner = require("minerator_cleaner")
 local stopwords = require("minerator_stopwords")
 local matcher = require("minerator_matcher")
+local lemma = require("minerator_lemma")
 local utils = require("mp.utils")
 
 local M = {}
 
 M.known_words = {}    -- Conhecidas: presentes em alguma frente do deck
-M.manual_known = {}   -- Lista "já sabia" manual
-M.postponed = {}      -- Adiados nesta sessão
-M.known_senses = {}   -- Mapa de sentidos conhecidos do Anki: termo -> { significado1, ... }
+M.manual_known = {}   -- Lista "ja sabia" manual
+M.postponed = {}      -- Adiados nesta sessao
+M.known_senses = {}   -- Mapa de sentidos conhecidos do Anki
+M.lemma_index = {}    -- Indice de candidatos de lema das conhecidas
+M.lemmatize = true
 
 -- Cores editoriais em formato ASS (BGR: &HBBGGRR&)
 -- Conhecidas e funcionais são texto branco neutro (fim do arco-íris)
@@ -23,7 +26,23 @@ M.colors = {
     postponed = "&HC8CCBD&"       -- Cinza discreto (#bdccc8)
 }
 
--- Classifica uma única palavra e devolve a cor ASS
+function M.rebuild_lemma_index()
+    if not M.lemmatize then M.lemma_index = {}; return end
+    M.lemma_index = lemma.build_index(M.known_words)
+    for k, v in pairs(lemma.build_index(M.manual_known)) do
+        M.lemma_index[k] = v
+    end
+end
+
+function M.is_word_known(norm)
+    if not norm or norm == "" then return false end
+    if M.manual_known[norm] or M.known_words[norm] then return true end
+    if not M.lemmatize then return false end
+    return lemma.is_known(norm, M.known_words, M.lemma_index)
+        or lemma.is_known(norm, M.manual_known, nil)
+end
+
+-- Classifica uma unica palavra e devolve a cor ASS
 function M.classify_word(raw_word)
     local norm = cleaner.normalize_word(raw_word)
     if norm == "" or norm:match("^%d+$") or stopwords.is_function_word(norm) then
@@ -32,13 +51,13 @@ function M.classify_word(raw_word)
     if M.postponed[norm] then
         return M.colors.postponed, "postponed"
     end
-    if M.manual_known[norm] or M.known_words[norm] then
+    if M.is_word_known(norm) then
         return M.colors.neutral, "known"
     end
     return M.colors.new, "new"
 end
 
--- Determina a cor e o tipo de uma expressão (incluindo detecção de novo sentido)
+-- Determina a cor e o tipo de uma expressao (embeddings + fallback por palavras-chave)
 local function classify_expression(expr, known_words, manual_known, postponed, known_senses)
     local canonical = cleaner.normalize_item(expr.canonical or "")
     local matched = cleaner.normalize_item(expr.matchedText or "")
@@ -55,7 +74,12 @@ local function classify_expression(expr, known_words, manual_known, postponed, k
         return M.colors.new_expression, "new"
     end
 
-    -- Se é conhecido mas possui sentido contextual detectado, avalia polissemia
+    if expr.is_new_sense == true then
+        return M.colors.new_sense, "new_sense"
+    elseif expr.is_new_sense == false then
+        return M.colors.neutral, "known"
+    end
+
     if expr.sense and known_senses then
         local senses = known_senses[canonical] or (matched ~= "" and known_senses[matched])
         if senses and #senses > 0 and not matcher.is_same_sense(expr.sense, senses) then
