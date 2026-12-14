@@ -5,6 +5,7 @@ local cleaner = require("minerator_cleaner")
 local stopwords = require("minerator_stopwords")
 local matcher = require("minerator_matcher")
 local lemma = require("minerator_lemma")
+local fs = require("minerator_fs")
 local utils = require("mp.utils")
 
 local M = {}
@@ -58,18 +59,22 @@ function M.classify_word(raw_word)
 end
 
 -- Determina a cor e o tipo de uma expressao (embeddings + fallback por palavras-chave)
-local function classify_expression(expr, known_words, manual_known, postponed, known_senses)
+function M.classify_expression(expr, known_words, manual_known, postponed, known_senses)
+    local kw = known_words or M.known_words
+    local mk = manual_known or M.manual_known
+    local pp = postponed or M.postponed
+    local ks = known_senses or M.known_senses
     local canonical = cleaner.normalize_item(expr.canonical or "")
     local matched = cleaner.normalize_item(expr.matchedText or "")
 
-    if (canonical ~= "" and postponed and postponed[canonical]) or (matched ~= "" and postponed and postponed[matched]) then
+    if (canonical ~= "" and pp and pp[canonical]) or (matched ~= "" and pp and pp[matched]) then
         return M.colors.postponed, "postponed"
     end
-    if (canonical ~= "" and manual_known and manual_known[canonical]) or (matched ~= "" and manual_known and manual_known[matched]) then
+    if (canonical ~= "" and mk and mk[canonical]) or (matched ~= "" and mk and mk[matched]) then
         return M.colors.neutral, "manual_known"
     end
 
-    local is_known = (canonical ~= "" and known_words and known_words[canonical]) or (matched ~= "" and known_words and known_words[matched])
+    local is_known = (canonical ~= "" and kw and kw[canonical]) or (matched ~= "" and kw and kw[matched])
     if not is_known then
         return M.colors.new_expression, "new"
     end
@@ -80,8 +85,8 @@ local function classify_expression(expr, known_words, manual_known, postponed, k
         return M.colors.neutral, "known"
     end
 
-    if expr.sense and known_senses then
-        local senses = known_senses[canonical] or (matched ~= "" and known_senses[matched])
+    if expr.sense and ks then
+        local senses = ks[canonical] or (matched ~= "" and ks[matched])
         if senses and #senses > 0 and not matcher.is_same_sense(expr.sense, senses) then
             return M.colors.new_sense, "new_sense"
         end
@@ -101,7 +106,7 @@ local function find_expression_ranges(cleaned_text, expressions, known_words, ma
             s, e = matcher.find_expression_in_text(cleaned_text, expr)
         end
         if s and e then
-            local color, expr_type = classify_expression(expr, known_words, manual_known, postponed, known_senses)
+            local color, expr_type = M.classify_expression(expr, known_words, manual_known, postponed, known_senses)
             if expr_type == "new" or expr_type == "new_sense" or expr_type == "postponed" then
                 table.insert(ranges, { start_pos = s, end_pos = e, color = color, type = expr_type })
             end
@@ -119,13 +124,14 @@ local function get_active_range(pos, ranges)
 end
 
 local function append_word_ass(parts, word, w_start, w_end, ranges, in_underline)
+    local esc_word = cleaner.ass_escape(word)
     local range = get_active_range(w_start, ranges)
     if range then
         if not in_underline then
-            table.insert(parts, string.format("{\\1c%s\\u1}%s", range.color, word))
+            table.insert(parts, string.format("{\\1c%s\\u1}%s", range.color, esc_word))
             in_underline = true
         else
-            table.insert(parts, string.format("{\\1c%s}%s", range.color, word))
+            table.insert(parts, string.format("{\\1c%s}%s", range.color, esc_word))
         end
         if w_end >= range.end_pos then
             table.insert(parts, "{\\u0}"); in_underline = false
@@ -133,7 +139,7 @@ local function append_word_ass(parts, word, w_start, w_end, ranges, in_underline
         return in_underline
     end
     if in_underline then table.insert(parts, "{\\u0}"); in_underline = false end
-    table.insert(parts, string.format("{\\1c%s}%s", M.classify_word(word), word))
+    table.insert(parts, string.format("{\\1c%s}%s", M.classify_word(word), esc_word))
     return false
 end
 
@@ -149,7 +155,7 @@ function M.format_ass_line(cleaned_text, font_size, expressions)
         local w_start, w_end = cleaned_text:find("[%w']+", pos)
         if not w_start then
             if in_underline then table.insert(parts, "{\\u0}") end
-            table.insert(parts, string.format("{\\1c%s}%s", M.colors.neutral, cleaned_text:sub(pos)))
+            table.insert(parts, string.format("{\\1c%s}%s", M.colors.neutral, cleaner.ass_escape(cleaned_text:sub(pos))))
             return prefix .. table.concat(parts, "")
         end
         if w_start > pos then
@@ -158,7 +164,7 @@ function M.format_ass_line(cleaned_text, font_size, expressions)
                 if in_underline then table.insert(parts, "{\\u0}"); in_underline = false end
                 table.insert(parts, string.format("{\\1c%s}", M.colors.neutral))
             end
-            table.insert(parts, cleaned_text:sub(pos, w_start - 1))
+            table.insert(parts, cleaner.ass_escape(cleaned_text:sub(pos, w_start - 1)))
         end
         in_underline = append_word_ass(parts, cleaned_text:sub(w_start, w_end), w_start, w_end, ranges, in_underline)
         pos = w_end + 1
@@ -168,14 +174,21 @@ function M.format_ass_line(cleaned_text, font_size, expressions)
     return prefix .. table.concat(parts, "")
 end
 
--- Marca palavras da frase como "já sabia"
-function M.mark_sentence_as_known(text)
-    local words = cleaner.extract_words(text)
-    for _, w in ipairs(words) do
-        if not stopwords.is_function_word(w) then
-            M.manual_known[w] = true
-        end
+local function mark_expressions_in_set(set_tbl, expressions)
+    for _, expr in ipairs(expressions or {}) do
+        local can = cleaner.normalize_item(expr.canonical or "")
+        local mat = cleaner.normalize_item(expr.matchedText or "")
+        if can ~= "" then set_tbl[can] = true end
+        if mat ~= "" then set_tbl[mat] = true end
     end
+end
+
+-- Marca palavras e expressoes da frase como "ja sabia"
+function M.mark_sentence_as_known(text, expressions)
+    for _, w in ipairs(cleaner.extract_words(text)) do
+        if not stopwords.is_function_word(w) then M.manual_known[w] = true end
+    end
+    mark_expressions_in_set(M.manual_known, expressions)
 end
 
 -- Marca um termo específico (palavra ou expressão) como "já sabia"
@@ -183,38 +196,26 @@ function M.mark_term_as_known(term)
     if not term or term == "" then return end
     local norm = cleaner.normalize_item(term)
     if norm ~= "" then M.manual_known[norm] = true end
-    local words = cleaner.extract_words(term)
-    for _, w in ipairs(words) do
-        if not stopwords.is_function_word(w) then
-            M.manual_known[w] = true
-        end
+    for _, w in ipairs(cleaner.extract_words(term)) do
+        if not stopwords.is_function_word(w) then M.manual_known[w] = true end
     end
 end
 
--- Salva a lista manual "já sabia" em arquivo JSON
+-- Salva a lista manual "já sabia" de forma atomica em JSON
 function M.save_manual_cache(path)
     if not path or path == "" then return false end
+    local dir = path:match("^(.*)[/\\][^/\\]+$")
+    if dir and dir ~= "" then fs.ensure_dir(dir) end
     local list = {}
-    for w, _ in pairs(M.manual_known) do
-        table.insert(list, w)
-    end
-    local json_str = utils.format_json(list)
-    if not json_str then return false end
-    local f = io.open(path, "w")
-    if not f then return false end
-    f:write(json_str)
-    f:close()
-    return true
+    for w, _ in pairs(M.manual_known) do table.insert(list, w) end
+    table.sort(list)
+    return fs.write_json(path, list)
 end
 
--- Carrega a lista manual "já sabia" do arquivo JSON
-function M.load_manual_cache(path)
-    if not path or path == "" then return false end
-    local f = io.open(path, "r")
-    if not f then return false end
-    local content = f:read("*all")
-    f:close()
-    local list, err = utils.parse_json(content)
+-- Carrega a lista manual "já sabia" do arquivo JSON (com fallback legado)
+function M.load_manual_cache(path, legacy_path)
+    local list = (path and path ~= "" and fs.read_json(path))
+        or (legacy_path and legacy_path ~= "" and fs.read_json(legacy_path))
     if not list or type(list) ~= "table" then return false end
     for _, w in ipairs(list) do
         local norm = cleaner.normalize_item(w)
@@ -223,14 +224,12 @@ function M.load_manual_cache(path)
     return true
 end
 
--- Marca palavras da frase como "adiado"
-function M.mark_sentence_as_postponed(text)
-    local words = cleaner.extract_words(text)
-    for _, w in ipairs(words) do
-        if not stopwords.is_function_word(w) then
-            M.postponed[w] = true
-        end
+-- Marca palavras e expressoes da frase como "adiado"
+function M.mark_sentence_as_postponed(text, expressions)
+    for _, w in ipairs(cleaner.extract_words(text)) do
+        if not stopwords.is_function_word(w) then M.postponed[w] = true end
     end
+    mark_expressions_in_set(M.postponed, expressions)
 end
 
 return M

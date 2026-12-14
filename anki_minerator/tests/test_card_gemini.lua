@@ -83,4 +83,43 @@ return function(T)
         T.eq(res.meaning, "ok")
         T.eq(calls, 3)
     end)
+
+    T.test("gemini: curl timeout (exit 28, empty stderr) advances to fallback model with clear error", function()
+        local tried = {}
+        proc.set_runner(function(args)
+            local cfg = io.open(args[3], "r"):read("*all")
+            local mod = cfg:match("models/([^:]+):generateContent")
+            table.insert(tried, mod)
+            if #tried == 1 then
+                return { status = 28, stdout = "", stderr = "" }
+            end
+            local ok_body = utils.format_json({
+                candidates = { { content = { parts = { { text = '{"ipa":"/d/","meaning":"deter","sense":"prevent action"}' } } } } }
+            })
+            return { status = 0, stdout = ok_body .. "\n200" }
+        end)
+        local res, err, used = gemini.generate_card_structured("deterrent", "It's an ethical deterrent.", "KEY123", {
+            gemini_model = "gemini-3.5-flash", gemini_fallback_models = "gemini-flash-latest"
+        })
+        proc.set_runner(nil)
+        T.eq(err, nil)
+        T.eq(used, "gemini-flash-latest")
+        T.eq(res.meaning, "deter")
+        T.eq(#tried, 2)
+    end)
+
+    T.test("gemini: offline curl (exit 6) aborts without empty error message", function()
+        local tried = 0
+        proc.set_runner(function()
+            tried = tried + 1
+            return { status = 6, stdout = "", stderr = "" }
+        end)
+        local res, err = gemini.generate_card_structured("deterrent", "It's an ethical deterrent.", "KEY123", {
+            gemini_model = "m1", gemini_fallback_models = "m2"
+        })
+        proc.set_runner(nil)
+        T.eq(res, nil)
+        T.eq(tried, 1)
+        T.contains(err, "exit 6")
+    end)
 end

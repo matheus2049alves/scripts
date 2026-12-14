@@ -59,4 +59,19 @@ return function(T)
         local s3 = matcher.find_expression_in_text("Turn the big bright light off.", "turn off")
         T.falsy(s3)
     end)
+
+    T.test("media: extract_audio applies sub_delay and builds ffmpeg -t duration", function()
+        local proc = require("minerator_proc")
+        local captured = nil
+        proc.set_runner(function(args) captured = args; return { status = 0, stdout = "" } end)
+        media.ffmpeg_path = "ffmpeg.exe"
+        media.audio_padding_start = 0.1
+        media.audio_padding_end = 0.2
+        local ok = media.extract_audio("v.mkv", 10.0, 12.0, "out.mp3", { sub_delay = 1.5 })
+        proc.set_runner(nil)
+        T.truthy(ok)
+        local joined = table.concat(captured, " ")
+        T.contains(joined, "-ss 11.400")
+        T.contains(joined, "-t 2.300")
+    end)
 end

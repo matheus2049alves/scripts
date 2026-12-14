@@ -8,6 +8,12 @@ local fs = require("minerator_fs")
 
 local M = {}
 
+local function non_empty(s)
+    if type(s) ~= "string" then return nil end
+    local t = s:match("^%s*(.-)%s*$")
+    return (t and t ~= "") and t or nil
+end
+
 local function escape_curl_val(val)
     return tostring(val):gsub("\\", "\\\\"):gsub('"', '\\"')
 end
@@ -17,6 +23,7 @@ function M.build_curl_config(url, headers, body_path, timeout_s)
     local lines = {
         string.format('url = "%s"', escape_curl_val(url)),
         "silent",
+        "show-error",
         string.format("max-time = %d", tonumber(timeout_s) or 15),
         'write-out = "\\n%{http_code}"'
     }
@@ -49,7 +56,7 @@ local function execute_curl(url, headers, body_str, timeout_s)
     if body_str ~= nil then
         body_path = fs.temp_filepath("minerator_body", "json")
         if not fs.write_atomic(body_path, body_str) then
-            return { status = 0, body = "", err = "Falha ao gravar body temporario" }
+            return { status = 0, body = "", err = "Falha ao gravar body temporario", curl_exit = -1, offline = false, timeout = false }
         end
     end
 
@@ -57,7 +64,7 @@ local function execute_curl(url, headers, body_str, timeout_s)
     local cfg_text = M.build_curl_config(url, headers, body_path, timeout_s)
     if not fs.write_atomic(cfg_path, cfg_text) then
         if body_path then os.remove(body_path) end
-        return { status = 0, body = "", err = "Falha ao gravar config temporaria do curl" }
+        return { status = 0, body = "", err = "Falha ao gravar config temporaria do curl", curl_exit = -1, offline = false, timeout = false }
     end
 
     local res = proc.await_subprocess({ "curl.exe", "-K", cfg_path }, timeout_s)
@@ -65,20 +72,27 @@ local function execute_curl(url, headers, body_str, timeout_s)
     if body_path then os.remove(body_path) end
 
     if not res or res.status ~= 0 then
-        local err_msg = (res and (res.stderr or res.error_string)) or "Falha de rede"
+        local exit_code = (res and tonumber(res.status)) or -1
+        local err_msg = (res and (non_empty(res.stderr) or non_empty(res.error_string)))
+            or string.format("Falha HTTP/curl (exit %s)", tostring(exit_code))
+        local is_offline = (exit_code == 6 or exit_code == 7)
+        local is_timeout = (exit_code == 28 or err_msg:find("timeout", 1, true) ~= nil)
         msg.debug("HTTP curl falha: " .. tostring(err_msg))
-        return { status = 0, body = "", err = err_msg }
+        return {
+            status = 0, body = "", err = err_msg,
+            curl_exit = exit_code, offline = is_offline, timeout = is_timeout
+        }
     end
 
     local http_code, resp_body = M.parse_http_response(res.stdout)
-    return { status = http_code, body = resp_body, err = nil }
+    return { status = http_code, body = resp_body, err = nil, curl_exit = 0, offline = false, timeout = false }
 end
 
 function M.post_json(url, payload_tbl, opts)
     opts = opts or {}
     local body_str = type(payload_tbl) == "string" and payload_tbl or utils.format_json(payload_tbl or {})
     if not body_str then
-        return { status = 0, body = "", err = "Falha ao serializar JSON" }
+        return { status = 0, body = "", err = "Falha ao serializar JSON", curl_exit = -1, offline = false, timeout = false }
     end
     return execute_curl(url, opts.headers, body_str, opts.timeout or 15)
 end

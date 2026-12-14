@@ -19,4 +19,18 @@ return function(T)
         T.truthy(s and e)
         T.eq(m, "looked it up")
     end)
+
+    T.test("matcher: matches 3-word phrasal-prepositional verbs and trailing apostrophes", function()
+        local s1, _, m1 = matcher.find_expression_in_text("She talked him out of it.", "talk out of")
+        T.truthy(s1)
+        T.eq(m1, "talked him out of")
+
+        local s2, _, m2 = matcher.find_expression_in_text("We're gettin' around it.", "gettin' around it")
+        T.truthy(s2)
+        T.eq(m2, "gettin' around it")
+
+        local s3, _, m3 = matcher.find_single_word_in_text("She tiptoed silently.", "tiptoe")
+        T.truthy(s3)
+        T.eq(m3, "tiptoed")
+    end)
 end

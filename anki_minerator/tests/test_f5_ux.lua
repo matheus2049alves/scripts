@@ -113,4 +113,57 @@ return function(T)
         T.list_contains(actions_seen, "guiEditNote")
         T.eq(history.peek_mined().note_id, 555)
     end)
+
+    T.test("miner & card: edit_term from sentence switches kind and highlights inflected lemma", function()
+        local card = require("minerator_card")
+        local fields = card.build_minerator_fields({
+            cue = { text = "It's why she tiptoed out." },
+            target = "tiptoe", canonical = "tiptoe", kind = "word", title = "V", time_pos = "00:01"
+        }, { meaning = "walk quietly", sense = "walk quietly" })
+        T.contains(fields.Sentence, '<span class="target">tiptoed</span>')
+        T.contains(fields.Sentence, "It&#39;s")
+        T.eq(fields.TargetInContext, "tiptoed")
+
+        history.clear()
+        notetype.ensured_models["AnkiMinerator"] = true
+        local step, sent_fields = 0, nil
+        preview.set_mock_handler(function()
+            step = step + 1
+            if step == 1 then return { action = "edit_term", new_target = "figure out" } end
+            return { action = "submit" }
+        end)
+        proc.set_runner(function(args)
+            if args[1] == "curl.exe" then
+                local cfg = io.open(args[3], "r"):read("*all")
+                if cfg:find("generateContent") then
+                    local ok_b = utils.format_json({ candidates = { { content = { parts = { { text = '{"ipa":"/f/","meaning":"solve","sense":"solve problem"}' } } } } } })
+                    return { status = 0, stdout = ok_b .. "\n200" }
+                end
+                local bp = cfg:match('data%-binary = "@([^"]+)"')
+                local req = bp and fs.read_json(bp)
+                if req and req.action == "canAddNotesWithErrorDetail" then return { status = 0, stdout = '{"result":[{"canAdd":true}],"error":null}\n200' } end
+                if req and req.action == "addNote" then sent_fields = req.params.note.fields; return { status = 0, stdout = '{"result":777,"error":null}\n200' } end
+            end
+            return { status = 0, stdout = "" }
+        end)
+        local snap = fs.temp_filepath("sn2", "jpg"); fs.write_atomic(snap, "x")
+        local vp, sp = fs.temp_filepath("mv2", "json"), fs.temp_filepath("ms2", "json")
+        local job = {
+            video_path = "v.mkv", title = "V", time_pos = "00:10",
+            cue = { text = "We need to figure it out.", start = 10.0, finish = 12.0 },
+            target = "We need to figure it out.", canonical = "We need to figure it out.", kind = "sentence", label = "Frase inteira",
+            temp_snap = snap, snap_filename = "s.jpg"
+        }
+        local ok = miner.run_job(job, 0, {
+            deck_name = "CIMV", note_format = "minerator", minerator_model_name = "AnkiMinerator",
+            gemini_api_key = "KEY", gemini_model = "m1", preview_before_add = true, image_max_height = 0
+        }, { vocab_v2 = vp, senses_v2 = sp })
+        preview.set_mock_handler(nil); proc.set_runner(nil); os.remove(vp); os.remove(sp)
+
+        T.truthy(ok)
+        T.eq(job.kind, "expression")
+        T.eq(sent_fields.Target, "figure out")
+        T.eq(sent_fields.TargetInContext, "figure it out")
+        T.truthy(vocab.targets["figure out"])
+    end)
 end

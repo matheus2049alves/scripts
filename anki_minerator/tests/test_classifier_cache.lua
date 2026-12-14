@@ -44,10 +44,24 @@ return function(T)
         T.eq(v[1], "faint")
 
         local sm = migration.sanitize_senses_map({
-            disclose = { "reveal info Synonyms: tell Expression Breakdown: stuff", "Reveal Info" }
+            disclose = { "reveal info Synonyms: tell Expression Breakdown: stuff", "Reveal Info" },
+            up = { "move upward" },
+            laurel = { "&quot;Laurel&quot; tem alguns significados:" }
         })
         T.eq(#sm.disclose, 1)
         T.eq(sm.disclose[1], "reveal info")
+        T.eq(sm.up, nil)
+        T.eq(sm.laurel, nil)
+    end)
+
+    T.test("classifier: mark_sentence_as_postponed also postpones expressions", function()
+        classifier.postponed = {}
+        classifier.mark_sentence_as_postponed("He looked it up.", {
+            { canonical = "look up", matchedText = "looked it up" }
+        })
+        T.truthy(classifier.postponed["look up"])
+        T.truthy(classifier.postponed["looked it up"])
+        classifier.postponed = {}
     end)
 
     T.test("media: find_ffmpeg locates ffmpeg and build_audio_args uses --no-config for mpv", function()

@@ -85,11 +85,12 @@ end
 function M.build_audio_args(encoder_type, encoder_bin, input_path, safe_start, safe_end, output_path, audio_opts)
     audio_opts = audio_opts or {}
     if encoder_type == "ffmpeg" then
+        local dur = math.max(0.1, safe_end - safe_start)
         local args = {
             encoder_bin, "-y",
             "-ss", string.format("%.3f", safe_start),
-            "-to", string.format("%.3f", safe_end),
-            "-i", input_path
+            "-i", input_path,
+            "-t", string.format("%.3f", dur)
         }
         if audio_opts.map then
             table.insert(args, "-map"); table.insert(args, audio_opts.map)
@@ -121,11 +122,11 @@ function M.extract_audio(video_path, start_time, end_time, output_path, audio_op
     if not video_path or not start_time or not end_time then
         return false, "Parametros invalidos para extracao de audio"
     end
-    local safe_start = math.max(0, start_time - M.audio_padding_start)
-    local safe_end = end_time + M.audio_padding_end
-    if (safe_end - safe_start) <= 0 then safe_end = safe_start + 2.0 end
-
     audio_opts = audio_opts or {}
+    local delay = tonumber(audio_opts.sub_delay) or 0
+    local safe_start = math.max(0, (start_time + delay) - M.audio_padding_start)
+    local safe_end = math.max(safe_start + 0.1, (end_time + delay) + M.audio_padding_end)
+    if (safe_end - safe_start) <= 0 then safe_end = safe_start + 2.0 end
     local input_path, map_spec = M.get_selected_audio_source(video_path)
     audio_opts.map = audio_opts.map or map_spec
 

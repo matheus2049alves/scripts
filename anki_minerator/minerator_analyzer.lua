@@ -3,16 +3,16 @@
 
 local mp = require("mp")
 local utils = require("mp.utils")
-local msg = require("mp.msg")
 local gemini = require("minerator_gemini")
 local matcher = require("minerator_matcher")
 local media = require("minerator_media")
 local proc = require("minerator_proc")
-local http = require("minerator_http")
 local fs = require("minerator_fs")
 local subparser = require("minerator_subparser")
 local embeddings = require("minerator_embeddings")
 local vocab = require("minerator_vocab")
+local prompts = require("minerator_prompts")
+local cleaner = require("minerator_cleaner")
 
 local M = {}
 
@@ -22,6 +22,14 @@ M.known_multiwords = {}
 M.is_analyzing = false
 M.cancel_requested = false
 M.ffmpeg_path = ""
+
+local TRIVIAL_EXPRESSIONS = {
+    ["tell me"] = true, ["talk to"] = true, ["excuse me"] = true, ["no problem"] = true,
+    ["thank you"] = true, ["thanks a lot"] = true, ["good morning"] = true, ["good night"] = true,
+    ["good to see you"] = true, ["nice to meet you"] = true, ["shut up"] = true, ["let's go"] = true,
+    ["oh my god"] = true, ["what the fuck"] = true, ["have time"] = true, ["decide to"] = true,
+    ["wear shoes"] = true, ["sing song"] = true, ["move you"] = true, ["answer question"] = true
+}
 
 function M.rebuild_multiwords(known_words, manual_known)
     local seen, list = {}, {}
@@ -39,15 +47,8 @@ function M.rebuild_multiwords(known_words, manual_known)
 end
 
 function M.cancel()
-    if M.is_analyzing then
-        M.cancel_requested = true
-        return true
-    end
+    if M.is_analyzing then M.cancel_requested = true; return true end
     return false
-end
-
-local function get_selected_sub_track()
-    return subparser.get_selected_sub_track()
 end
 
 M.find_subtitle_source = subparser.find_subtitle_source
@@ -58,17 +59,14 @@ function M.get_cache_filepath(video_path, track)
     local script_dir = mp.get_script_directory() or "c:/mpv/portable_config/scripts/anki_minerator"
     local expr_dir = utils.join_path(fs.get_cache_dir(script_dir), "expressions")
     fs.ensure_dir(expr_dir)
-    local tr = track or get_selected_sub_track() or {}
+    local tr = track or subparser.get_selected_sub_track() or {}
     local key = string.format("%s|%s|%s", video_path, tostring(tr.id or 0), tostring(tr.lang or ""))
     return utils.join_path(expr_dir, fs.fnv1a_hash(key) .. ".json")
 end
 
 function M.load_cached_expressions(video_path)
     local data = fs.read_json(M.get_cache_filepath(video_path))
-    if data then
-        M.active_expressions = data
-        return data
-    end
+    if data then M.active_expressions = data; return data end
     M.active_expressions = {}
     return {}
 end
@@ -86,52 +84,41 @@ function M.find_ffmpeg()
     return media.find_ffmpeg()
 end
 
-local function build_batch_prompt(cues_chunk)
-    local formatted = {}
-    for i, c in ipairs(cues_chunk) do
-        table.insert(formatted, string.format("[%d] %s", i, c.text))
-    end
-    return string.format([[You are an expert English linguist specialized in SLA.
-Analyze transcript lines and identify Phrasal Verbs, Idioms, and Collocations.
-Lines:
-%s
-OUTPUT: Return ONLY a valid JSON array of objects (no markdown).
-Format: [{"canonical": "base form (e.g. 'look up')", "matchedText": "exact verbatim inflected text (e.g. 'looked up')", "sense": "concise meaning in 2-4 English words (e.g. 'search for info')", "type": "phrasal_verb|idiom|collocation", "line": 1}]. No single words.
-CRITICAL: matchedText MUST be the exact verbatim string from the line, preserving past tense (-ed), gerund (-ing), or separated pronouns.]], table.concat(formatted, "\n"))
+local function is_valid_detected_item(item, cue_text)
+    if type(item) ~= "table" then return false end
+    local can = tostring(item.canonical or ""):match("^%s*(.-)%s*$")
+    local mat = tostring(item.matchedText or ""):match("^%s*(.-)%s*$")
+    if can == "" or mat == "" then return false end
+    local has_multi = can:find("[%s%-]") or mat:find("[%s%-]")
+    if not has_multi then return false end
+    if TRIVIAL_EXPRESSIONS[cleaner.normalize_item(can)] then return false end
+    if cue_text and not matcher.find_expression_in_text(cue_text, item) then return false end
+    return true
 end
 
-local function analyze_chunk(cues_chunk, api_key, model_name)
-    local json_body = utils.format_json({
-        contents = { { parts = { { text = build_batch_prompt(cues_chunk) } } } },
-        generationConfig = { temperature = 0.1, responseMimeType = "application/json" }
+local function analyze_chunk(cues_chunk, api_key, model_name, opts)
+    local prompt = prompts.build_batch_prompt(cues_chunk)
+    local items, _, err = gemini.call_generate_json(prompt, prompts.BATCH_SCHEMA, api_key, {
+        gemini_model = model_name or "gemini-3.5-flash-lite",
+        gemini_fallback_models = opts and opts.gemini_fallback_models or "gemini-3.5-flash,gemini-flash-latest",
+        gemini_thinking_level = opts and opts.gemini_thinking_level or "minimal",
+        log_action = "analyzer",
+        temperature = 0.1,
+        timeout = 25
     })
-    local models = { model_name or "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest" }
-    local last_err = nil
+    if not items or type(items) ~= "table" then return nil, err or "Falha no lote" end
 
-    for _, mod in ipairs(models) do
-        local url = string.format("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", mod)
-        local resp = http.post_json(url, json_body, { headers = { ["x-goog-api-key"] = api_key }, timeout = 20 })
-        if resp.status == 200 and resp.body ~= "" then
-            local data = utils.parse_json(resp.body)
-            local text = data and data.candidates and #data.candidates > 0
-                and data.candidates[1].content and data.candidates[1].content.parts
-                and data.candidates[1].content.parts[1].text
-            if text then
-                gemini.save_debug_log("analyzer", json_body, resp.body, nil, api_key)
-                local clean_json = text:gsub("^```[a-z]*\r?\n", ""):gsub("\r?\n```$", "")
-                local items = utils.parse_json(clean_json) or {}
-                for _, item in ipairs(items) do
-                    local cue = cues_chunk[tonumber(item.line) or 0]
-                    if cue then item.cue_start = cue.start; item.cue_finish = cue.finish end
-                end
-                return items, nil
-            end
-        else
-            last_err = resp.err or ("HTTP " .. tostring(resp.status))
-            if resp.status == 400 or resp.status == 401 or resp.status == 403 then break end
+    local valid = {}
+    for _, item in ipairs(items) do
+        local cue = cues_chunk[tonumber(item.line) or 0]
+        if cue and is_valid_detected_item(item, cue.text) then
+            item.cue_start = cue.start
+            item.cue_finish = cue.finish
+            item.cue_text = cue.text
+            table.insert(valid, item)
         end
     end
-    return nil, last_err or "Falha no lote"
+    return valid, nil
 end
 
 local function build_cue_chunks(cues, chunk_size)
@@ -144,7 +131,7 @@ local function build_cue_chunks(cues, chunk_size)
     return chunks
 end
 
-local function process_chunks_concurrent(chunks, resolved_key, model_name, on_progress)
+local function process_chunks_concurrent(chunks, resolved_key, model_name, on_progress, opts)
     local all_detected, error_count, next_idx, completed, active_workers = {}, 0, 1, 0, 0
     local co_parent = coroutine.running()
 
@@ -153,7 +140,7 @@ local function process_chunks_concurrent(chunks, resolved_key, model_name, on_pr
         while not M.cancel_requested and next_idx <= #chunks do
             local idx = next_idx; next_idx = next_idx + 1
             if on_progress then on_progress(completed, #chunks, #all_detected) end
-            local det = analyze_chunk(chunks[idx], resolved_key, model_name)
+            local det = analyze_chunk(chunks[idx], resolved_key, model_name, opts)
             if det then
                 for _, item in ipairs(det) do table.insert(all_detected, item) end
             else
@@ -173,8 +160,9 @@ local function process_chunks_concurrent(chunks, resolved_key, model_name, on_pr
     return all_detected, error_count
 end
 
-function M.get_next_cue(video_path, cur_finish)
+local function ensure_cues_loaded(video_path)
     if (#M.active_cues == 0) and video_path then
+        mp.osd_message("[AnkiMinerator] Lendo trilha de legenda...", 2)
         local src, _, is_tmp = M.find_subtitle_source(video_path)
         if src then
             local content = fs.read_text(src)
@@ -182,8 +170,21 @@ function M.get_next_cue(video_path, cur_finish)
             if content then M.active_cues = subparser.parse(content, src) end
         end
     end
+end
+
+function M.get_next_cue(video_path, cur_finish)
+    ensure_cues_loaded(video_path)
     for _, c in ipairs(M.active_cues or {}) do
-        if (c.start or 0) >= (cur_finish or 0) - 0.1 then
+        if (c.start or 0) >= (cur_finish or 0) - 0.1 then return c end
+    end
+    return nil
+end
+
+function M.get_prev_cue(video_path, cur_start)
+    ensure_cues_loaded(video_path)
+    for i = #(M.active_cues or {}), 1, -1 do
+        local c = M.active_cues[i]
+        if (c.finish or 0) <= (cur_start or 0) + 0.15 and (c.start or 0) < (cur_start or 0) - 0.05 then
             return c
         end
     end
@@ -208,9 +209,10 @@ function M.analyze_video_subtitles(video_path, srt_path, api_key, model_name, on
 
     M.active_cues = cues
     M.is_analyzing, M.cancel_requested = true, false
-    local all_detected, error_count = process_chunks_concurrent(build_cue_chunks(cues, 40), resolved_key, model_name, on_progress)
+    local all_detected, error_count = process_chunks_concurrent(build_cue_chunks(cues, 40), resolved_key, model_name, on_progress, opts)
 
     if not M.cancel_requested then
+        table.sort(all_detected, function(a, b) return (a.cue_start or 0) < (b.cue_start or 0) end)
         embeddings.annotate_polysemy(all_detected, vocab.senses, vocab.targets, resolved_key, opts)
         M.active_expressions = all_detected
         M.save_cached_expressions(video_path, all_detected, sel_track)
@@ -218,6 +220,25 @@ function M.analyze_video_subtitles(video_path, srt_path, api_key, model_name, on
     M.is_analyzing = false
     if on_complete then on_complete(#all_detected, error_count, M.cancel_requested) end
     return true, nil
+end
+
+function M.mark_expression_mined(term, sense, video_path)
+    local norm = cleaner.normalize_item(term or "")
+    if norm == "" then return end
+    local changed = false
+    for _, expr in ipairs(M.active_expressions or {}) do
+        local can = cleaner.normalize_item(expr.canonical or "")
+        local mat = cleaner.normalize_item(expr.matchedText or "")
+        if can == norm or mat == norm then
+            if not sense or sense == "" or not expr.sense or matcher.is_same_sense(expr.sense, { sense }) then
+                expr.is_new_sense = false
+                changed = true
+            end
+        end
+    end
+    if changed and video_path and video_path ~= "" then
+        M.save_cached_expressions(video_path, M.active_expressions)
+    end
 end
 
 local function matches_cue_window(expr, cue_start, strict_cue)
@@ -233,10 +254,14 @@ function M.find_expressions_in_sentence(sentence, known_words, manual_known, cue
         if matches_cue_window(expr, cue_start, strict_cue) then
             local s, e, m = matcher.find_expression_in_text(sentence, expr)
             if s and e and m then
-                local key = (expr.canonical or m):lower()
+                local key = (expr.canonical or m):lower() .. "@" .. tostring(s)
                 if not seen[key] then
                     seen[key] = true
-                    table.insert(found, { canonical = expr.canonical or m, matchedText = m, type = expr.type or "expression", sense = expr.sense, start_pos = s, end_pos = e })
+                    table.insert(found, {
+                        canonical = expr.canonical or m, matchedText = m,
+                        type = expr.type or "expression", sense = expr.sense,
+                        is_new_sense = expr.is_new_sense, start_pos = s, end_pos = e
+                    })
                 end
             end
         end
@@ -246,10 +271,11 @@ function M.find_expressions_in_sentence(sentence, known_words, manual_known, cue
         M.rebuild_multiwords(known_words, manual_known)
     end
     for _, term in ipairs(M.known_multiwords) do
-        if not seen[term:lower()] then
-            local s, e, m = matcher.find_expression_in_text(sentence, term)
-            if s and e and m then
-                seen[term:lower()] = true
+        local s, e, m = matcher.find_expression_in_text(sentence, term)
+        if s and e and m then
+            local key = term:lower() .. "@" .. tostring(s)
+            if not seen[key] then
+                seen[key] = true
                 table.insert(found, { canonical = term, matchedText = m, type = "expression", start_pos = s, end_pos = e })
             end
         end

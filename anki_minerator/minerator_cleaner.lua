@@ -3,6 +3,14 @@
 
 local M = {}
 
+local SDH_WORDS = {
+    "sigh", "groan", "gasp", "laugh", "chuckl", "sob", "pant", "whisper", "mutter",
+    "murmur", "grunt", "snort", "cough", "clear", "music", "singing", "speaking",
+    "inaudible", "applause", "cheering", "scream", "crying", "breathing", "sniffl",
+    "bleep", "buzz", "ringing", "knocking", "footsteps", "thunder", "wind", "door",
+    "scoff", "exhal", "inhal", "sniff", "snicker", "snarl", "yawn", "bell", "siren"
+}
+
 -- Normaliza aspas e apostrofos tipograficos antes de tokenizar (ex: don’t -> don't)
 function M.normalize_quotes(text)
     if not text then return "" end
@@ -19,30 +27,56 @@ function M.remove_media_refs(text)
     return clean
 end
 
--- 1. Remove tags HTML e de formatacao/posicionamento
+-- Escapa chaves ASS para exibicao segura em overlays ass-events
+function M.ass_escape(text)
+    if not text then return "" end
+    return (tostring(text):gsub("[\r\n]+", " "):gsub("{", "\\{"):gsub("}", "\\}"))
+end
+
+-- 1. Remove tags HTML/ASS preservando palavras partidas por tags inline
 function M.remove_html_and_tags(text)
     if not text then return "" end
-    local clean = text:gsub("<[^>]+>", " ")
-    clean = clean:gsub("%{[^}]+%}", " ")
-    clean = clean:gsub("&nbsp;", " ")
-    clean = clean:gsub("&amp;", "&")
-    clean = clean:gsub("&quot;", '"')
-    clean = clean:gsub("&#39;", "'")
+    local clean = text:gsub("<[Bb][Rr]%s*/?>", "\n"):gsub("</[Pp]>", "\n"):gsub("</[Dd][Ii][Vv]>", "\n")
+    clean = clean:gsub("<[^>]+>", ""):gsub("%{[^}]+%}", "")
+    clean = clean:gsub("&nbsp;", " "):gsub("&amp;", "&"):gsub("&quot;", '"')
+    clean = clean:gsub("&#39;", "'"):gsub("&apos;", "'"):gsub("&#x27;", "'")
+    clean = clean:gsub("&lt;", "<"):gsub("&gt;", ">")
+    clean = clean:gsub("&ndash;", "-"):gsub("&mdash;", "-"):gsub("&hellip;", "...")
     return clean
 end
 
--- 2. Remove efeitos sonoros entre colchetes ou parenteses em maiusculas
+local function is_sdh_paren(inner)
+    if not inner or inner == "" or #inner > 32 then return false end
+    if not inner:match("%l") and inner:match("%u") then return true end
+    local low = inner:lower()
+    if low:match("^in %a+$") then return true end
+    for _, w in ipairs(SDH_WORDS) do
+        if low:find(w, 1, true) then return true end
+    end
+    return false
+end
+
+-- 2. Remove efeitos sonoros entre colchetes, parenteses SDH e linhas musicais
 function M.remove_bracketed_sounds(text)
     if not text then return "" end
     local clean = text:gsub("%[[^%]]*%]", " ")
-    clean = clean:gsub("%([%u%s%d]+%)", " ")
-    return clean
+    clean = clean:gsub("%(([^%)]*)%)", function(inner)
+        return is_sdh_paren(inner) and " " or ("(" .. inner .. ")")
+    end)
+    local lines = {}
+    for line in (clean .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+        local has_note = line:find("\226\153\170", 1, true) or line:find("\226\153\171", 1, true)
+        local stripped = line:gsub("\226\153[\170\171]", "")
+        if not has_note or stripped:match("^%s*$") then
+            table.insert(lines, stripped)
+        end
+    end
+    return table.concat(lines, "\n")
 end
 
--- 3. Remove nomes de falantes em CAIXA ALTA no inicio da linha (ex: "JOHN:", "MAN 2:", ">>")
+-- 3. Remove nomes de falantes em CAIXA ALTA no inicio da linha (ex: "JOHN:", "MAN 2:", "- JOHN:")
 local function is_upper_speaker(prefix)
-    if #prefix == 0 or #prefix > 25 then return false end
-    if prefix:match("%l") then return false end
+    if #prefix == 0 or #prefix > 25 or prefix:match("%l") then return false end
     local words = 0
     for _ in prefix:gmatch("%S+") do words = words + 1 end
     return words >= 1 and words <= 3
@@ -52,25 +86,28 @@ function M.remove_speaker_names(text)
     if not text then return "" end
     local lines = {}
     for line in text:gmatch("[^\r\n]+") do
-        local l = line:gsub("^%s*>>%s*", "")
+        local l = line:gsub("^%s*>>%s*", ""):gsub("^%s*%-%s+", "")
         local prefix, rest = l:match("^%s*([^:]+):%s*(.*)$")
-        if prefix and is_upper_speaker(prefix) then
-            l = rest
-        end
+        if prefix and is_upper_speaker(prefix) then l = rest end
+        l = l:gsub("%s+%-%s+(%u)", " %1")
         table.insert(lines, l)
     end
-    local combined = table.concat(lines, " ")
-    return (combined:gsub("%s*>>%s*", " "))
+    return (table.concat(lines, " "):gsub("%s*>>%s*", " "))
 end
 
 -- 4. Ajusta espacamentos e pontuacoes
 function M.adjust_spacing(text)
     if not text then return "" end
-    local clean = text:gsub("[\r\n]+", " ")
-    clean = clean:gsub("%s+", " ")
-    clean = clean:gsub("%s+([,.:;?!])", "%1")
+    local clean = text:gsub("[\r\n]+", " "):gsub("%s+", " "):gsub("%s+([,.:;?!])", "%1")
     clean = clean:gsub("(%w)%s+['’]%s+(%w)", "%1'%2")
     return clean:match("^%s*(.-)%s*$") or ""
+end
+
+local function is_credit_line(cleaned)
+    local low = cleaned:lower()
+    return low:match("^english%s*%-?%s*sdh$") ~= nil
+        or low:match("^subtitles?%s+by%s+") ~= nil
+        or low:match("^synced%s+and%s+corrected%s+by%s+") ~= nil
 end
 
 -- Funcao principal de limpeza de legenda
@@ -80,19 +117,18 @@ function M.clean_cue_text(raw_text)
     t = M.remove_html_and_tags(t)
     t = M.remove_bracketed_sounds(t)
     t = M.remove_speaker_names(t)
-    return M.adjust_spacing(t)
+    local res = M.adjust_spacing(t)
+    if is_credit_line(res) then return "" end
+    return res
 end
 
--- Normaliza uma palavra para comparacao no vocabulario
 function M.normalize_word(raw_word)
     if not raw_word then return "" end
     local lower = string.lower(M.normalize_quotes(raw_word))
-    local normalized = lower:gsub("[^a-z0-9']", "")
-    normalized = normalized:gsub("^'+", ""):gsub("'+$", "")
+    local normalized = lower:gsub("[^a-z0-9']", ""):gsub("^'+", ""):gsub("'+$", "")
     return normalized:match("^%s*(.-)%s*$") or ""
 end
 
--- Normaliza um item (palavra ou expressao multi-palavra)
 function M.normalize_item(text)
     if not text then return "" end
     local clean = M.normalize_quotes(text):lower():match("^%s*(.-)%s*$") or ""
@@ -103,7 +139,6 @@ function M.normalize_item(text)
     return M.normalize_word(clean)
 end
 
--- Extrai lista de palavras validas normalizadas (sem digitos nem tokens de 1 letra invalidos)
 function M.extract_words(text)
     local words = {}
     if not text then return words end

@@ -89,4 +89,52 @@ return function(T)
         T.truthy(vocab.context["address"])
         T.eq(vocab.senses["look up"][1], "search for information")
     end)
+
+    T.test("anki: check_duplicate catches Basic targets when online, ignores sentence kind, and merges split spans", function()
+        vocab.reset(); vocab.senses = {}
+        vocab.add_target("legacyword")
+        proc.set_runner(function()
+            return { status = 0, stdout = '{"result":[{"canAdd":true}],"error":null}\n200' }
+        end)
+        local dup = anki.check_duplicate("CIMV", "AnkiMinerator", "legacyword", "word", true)
+        proc.set_runner(nil)
+        T.truthy(dup)
+
+        anki.extract_note_vocab({
+            fields = {
+                Target = { value = "This full sentence should not enter targets." },
+                Sentence = { value = "This full sentence should not enter targets." },
+                Kind = { value = "sentence" }
+            }
+        }, "Front", "Back")
+        T.falsy(vocab.targets["this full sentence should not enter targets"])
+        T.truthy(vocab.context["sentence"])
+
+        anki.extract_note_vocab({
+            fields = {
+                Front = { value = "He <b>backed</b> me <b>up</b> there." },
+                Back = { value = "<b>Meaning:</b> supported someone" }
+            }
+        }, "Front", "Back")
+        T.truthy(vocab.targets["backed up"])
+        T.falsy(vocab.targets["up"])
+    end)
+
+    T.test("anki: partial fetch_deck_vocabulary keeps previous vocab intact in memory", function()
+        vocab.reset(); vocab.senses = {}
+        vocab.add_target("existing")
+        proc.set_runner(function(args)
+            local cfg = io.open(args[3], "r"):read("*all")
+            local bp = cfg:match('data%-binary = "@([^"]+)"')
+            local req = bp and fs.read_json(bp)
+            if req and req.action == "findNotes" then
+                return { status = 0, stdout = '{"result":[1],"error":null}\n200' }
+            end
+            return { status = 28, stdout = "", stderr = "" }
+        end)
+        local res = anki.fetch_deck_vocabulary("CIMV", "Front", "Back")
+        proc.set_runner(nil)
+        T.truthy(res.partial)
+        T.truthy(vocab.targets["existing"])
+    end)
 end

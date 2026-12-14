@@ -5,6 +5,7 @@ local mp = require("mp")
 local cleaner = require("minerator_cleaner")
 local stopwords = require("minerator_stopwords")
 local matcher = require("minerator_matcher")
+local classifier = require("minerator_classifier")
 
 local M = {}
 
@@ -26,6 +27,9 @@ function M.highlight_term(sentence, term, color)
     local span_tpl = '<span style="color: %s; font-weight: bold;">%s</span>'
 
     local s, e, matched = matcher.find_expression_in_text(sentence, term)
+    if not (s and e and matched) then
+        s, e, matched = matcher.find_single_word_in_text(sentence, term)
+    end
     if s and e and matched then
         return sentence:sub(1, s - 1) .. string.format(span_tpl, col, matched) .. sentence:sub(e + 1)
     end
@@ -38,24 +42,38 @@ function M.highlight_term(sentence, term, color)
     return sentence .. string.format(' <span style="color: %s; font-weight: bold;">[%s]</span>', col, term)
 end
 
+local function append_expression_candidates(candidates, seen, known_words, detected_expressions, is_known_mode)
+    for _, expr in ipairs(detected_expressions or {}) do
+        local text = expr.matchedText or expr.canonical
+        local norm = cleaner.normalize_item(text)
+        local include, out_type = false, expr.type or "expression"
+        if norm ~= "" and not seen[norm] then
+            if is_known_mode then
+                local can_norm = cleaner.normalize_item(expr.canonical or "")
+                local is_k = (known_words and known_words[norm]) or (can_norm ~= "" and known_words and known_words[can_norm])
+                include = not is_k
+            else
+                local _, st = classifier.classify_expression(expr, known_words)
+                if st == "new" then
+                    include = true
+                elseif st == "new_sense" or expr.type == "new_sense" then
+                    include, out_type = true, "new_sense"
+                end
+            end
+        end
+        if include then
+            seen[norm] = true
+            table.insert(candidates, { text = text, canonical = expr.canonical or text, type = out_type, sense = expr.sense })
+        end
+    end
+end
+
 function M.extract_candidates(sentence, known_words, detected_expressions, mode, is_known_fn)
     local candidates, seen = {}, {}
     local is_known_mode = (mode == "known")
     local check_known = is_known_fn or function(w) return known_words and known_words[w] == true end
 
-    for _, expr in ipairs(detected_expressions or {}) do
-        local text = expr.matchedText or expr.canonical
-        local norm = cleaner.normalize_item(text)
-        local can_norm = cleaner.normalize_item(expr.canonical or "")
-        local is_known = (norm ~= "" and known_words and known_words[norm]) or (can_norm ~= "" and known_words and known_words[can_norm])
-        if norm ~= "" and not seen[norm] and (not is_known or expr.type == "new_sense" or is_known_mode) then
-            seen[norm] = true
-            table.insert(candidates, {
-                text = text, canonical = expr.canonical or text,
-                type = expr.type or "expression", sense = expr.sense
-            })
-        end
-    end
+    append_expression_candidates(candidates, seen, known_words, detected_expressions, is_known_mode)
 
     for _, w in ipairs(cleaner.extract_words(sentence)) do
         if not stopwords.is_function_word(w) and (not check_known(w) or is_known_mode) and not seen[w] then
@@ -109,7 +127,7 @@ local TAG_MAP = {
 }
 
 local function format_candidate_line(key_label, cand)
-    local label = cand.label or cand.text
+    local label = cleaner.ass_escape(cand.label or cand.text)
     local tag = TAG_MAP[cand.type] or "{\\1c&HC8D48B&}[Expressao]{\\1c&HFFFFFF&}"
     return string.format("   {\\1c&H79BAE6&}[%s]{\\1c&HFFFFFF&}  %s  %s\\N", key_label, label, tag)
 end
@@ -184,15 +202,16 @@ function M.open_known_menu(sentence, classifier, analyzer, manual_cache_file, on
         mp.osd_message("[AnkiMinerator] Todas as palavras da frase ja sao conhecidas!", 2.5); return
     end
 
+    local was_paused = mp.get_property_bool("pause")
     mp.set_property_bool("pause", true)
     local menu_opts = {
         title_text = "  {\\1c&HC8CCBD&}JÁ SABIA{\\1c&HFFFFFF&} — Escolha o termo que você já conhece:",
         border_color = "&HC8CCBD&", cancel_color = "&HAFA39C&"
     }
     M.open_menu(candidates, function(selected)
-        mp.set_property_bool("pause", false)
+        mp.set_property_bool("pause", was_paused == true)
         if selected.type == "all" then
-            classifier.mark_sentence_as_known(sentence)
+            classifier.mark_sentence_as_known(sentence, exprs)
             mp.osd_message("[AnkiMinerator] Frase inteira marcada como conhecida!", 2.5)
         else
             classifier.mark_term_as_known(selected.text)
@@ -200,7 +219,7 @@ function M.open_known_menu(sentence, classifier, analyzer, manual_cache_file, on
         end
         if manual_cache_file then classifier.save_manual_cache(manual_cache_file) end
         if on_complete then on_complete() end
-    end, function() mp.set_property_bool("pause", false) end, menu_opts)
+    end, function() mp.set_property_bool("pause", was_paused == true) end, menu_opts)
 end
 
 return M

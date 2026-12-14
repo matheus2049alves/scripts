@@ -50,12 +50,19 @@ return function(T)
         local neg = {
             {"need","ne"}, {"feed","fe"}, {"red","r"}, {"bed","b"},
             {"glass","glas"}, {"pass","pas"}, {"bus","bu"}, {"his","hi"},
-            {"ring","r"}, {"sing","s"}, {"king","k"}, {"wing","w"}
+            {"ring","r"}, {"sing","s"}, {"king","k"}, {"wing","w"},
+            {"hoping","hop"}, {"scaring","scar"}, {"staring","star"},
+            {"pining","pin"}, {"taping","tap"}, {"singing","singe"},
+            {"matter","mat"}, {"manner","man"}, {"summer","sum"}, {"butter","but"}
         }
         for _, pair in ipairs(neg) do
             local w, bad = pair[1], pair[2]
             T.falsy(lemma.is_known(w, { [bad] = true }), w .. " must not match " .. bad)
+            local idx = lemma.build_index({ [bad] = true })
+            T.falsy(lemma.is_known(w, { [bad] = true }, idx), w .. " must not match index " .. bad)
         end
+        T.truthy(lemma.is_known("hoping", { hope = true }))
+        T.truthy(lemma.is_known("scaring", { scare = true }))
     end)
 
     T.test("classifier: classify_word recognizes inflections when lemmatize=true", function()

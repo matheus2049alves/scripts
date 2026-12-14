@@ -106,35 +106,54 @@ function M.get_verb_forms(verb)
     return list
 end
 
+local DOUBLE_COMP = {
+    big = true, hot = true, fat = true, thin = true, sad = true,
+    wet = true, mad = true, red = true, dim = true, slim = true,
+    grim = true, fit = true, flat = true, glad = true, tan = true
+}
+
 local function add_cand(seen, list, w)
     if w and #w >= 2 and not seen[w] then seen[w] = true; table.insert(list, w) end
 end
 
+local function is_monosyllabic_cvc(stem)
+    return stem:match("^[^aeiouy]*[aeiou][b-df-hj-np-tv-z]$") ~= nil
+end
+
+local function can_append_silent_e(stem)
+    return not stem:match("ng$") and not stem:match("ck$") and not stem:match("[wxy]$") and not stem:match("ss$")
+end
+
+local function add_ed_ing_stem(w, stem, seen, list)
+    if not is_monosyllabic_cvc(stem) then
+        local irr = M.IRREGULAR_FORMS[stem]
+        local valid_base = not irr
+        if irr then
+            for _, f in ipairs(irr) do if f == w then valid_base = true; break end end
+        end
+        if valid_base then add_cand(seen, list, stem) end
+    end
+    if can_append_silent_e(stem) then add_cand(seen, list, stem .. "e") end
+    if stem:match("^(.*[^aeiou])([^aeiou])$") and stem:sub(-1) == stem:sub(-2, -2) and #stem >= 4 then
+        add_cand(seen, list, stem:sub(1, -2))
+    end
+end
+
 local function add_ed_ing_er_candidates(w, seen, list)
     local stem_ed = w:match("^(.+)ed$")
-    if stem_ed and #stem_ed >= 3 then
-        add_cand(seen, list, stem_ed)
-        add_cand(seen, list, stem_ed .. "e")
-        local d = stem_ed:match("^(.*[^aeiou])([^aeiou])$")
-        if d and stem_ed:sub(-1) == stem_ed:sub(-2, -2) and #stem_ed >= 4 then
-            add_cand(seen, list, stem_ed:sub(1, -2))
-        end
-    end
+    if stem_ed and #stem_ed >= 3 then add_ed_ing_stem(w, stem_ed, seen, list) end
+
     local stem_ing = w:match("^(.+)ing$")
-    if stem_ing and #stem_ing >= 3 then
-        add_cand(seen, list, stem_ing)
-        add_cand(seen, list, stem_ing .. "e")
-        if stem_ing:sub(-1) == stem_ing:sub(-2, -2) and #stem_ing >= 4 then
-            add_cand(seen, list, stem_ing:sub(1, -2))
-        end
-    end
+    if stem_ing and #stem_ing >= 3 then add_ed_ing_stem(w, stem_ing, seen, list) end
+
     local stem_er = w:match("^(.+)er$") or w:match("^(.+)est$")
     if stem_er and #stem_er >= 3 then
-        add_cand(seen, list, stem_er)
-        add_cand(seen, list, stem_er .. "e")
+        if not is_monosyllabic_cvc(stem_er) then add_cand(seen, list, stem_er) end
+        if can_append_silent_e(stem_er) then add_cand(seen, list, stem_er .. "e") end
         if stem_er:match("i$") and #stem_er >= 3 then add_cand(seen, list, stem_er:sub(1, -2) .. "y") end
         if stem_er:sub(-1) == stem_er:sub(-2, -2) and #stem_er >= 4 then
-            add_cand(seen, list, stem_er:sub(1, -2))
+            local base_dbl = stem_er:sub(1, -2)
+            if DOUBLE_COMP[base_dbl] then add_cand(seen, list, base_dbl) end
         end
     end
 end

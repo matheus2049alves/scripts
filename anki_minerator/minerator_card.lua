@@ -1,29 +1,40 @@
 -- minerator_card.lua
 -- Montagem estruturada de cards (AnkiMinerator) e fallback legado (Basic)
 
-local selector = require("minerator_selector")
 local gemini = require("minerator_gemini")
 local fs = require("minerator_fs")
 local matcher = require("minerator_matcher")
 
 local M = {}
 
-local function highlight_for_notetype(sentence, target, kind)
-    if kind == "sentence" then return fs.html_escape(sentence) end
-    local esc_sentence = fs.html_escape(sentence)
-    local s, e, matched = matcher.find_expression_in_text(sentence, target)
+local function find_match_span(sentence, target)
+    local s, e, m = matcher.find_expression_in_text(sentence, target)
+    if s and e and m then return s, e, m end
+    s, e, m = matcher.find_single_word_in_text(sentence, target)
+    if s and e and m then return s, e, m end
+    local esc = target:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+    local ci = esc:gsub("%a", function(c) return "[" .. c:lower() .. c:upper() .. "]" end)
+    s, e = sentence:find("%f[%w']" .. ci .. "%f[^%w']")
+    if s and e then return s, e, sentence:sub(s, e) end
+    return nil
+end
+
+local function highlight_with_tpl(sentence, target, kind, span_tpl)
+    if kind == "sentence" or not target or target == "" or target == sentence then
+        return fs.html_escape(sentence)
+    end
+    local s, e, matched = find_match_span(sentence, target)
     if s and e and matched then
         return fs.html_escape(sentence:sub(1, s - 1))
-            .. '<span class="target">' .. fs.html_escape(matched) .. '</span>'
+            .. string.format(span_tpl, fs.html_escape(matched))
             .. fs.html_escape(sentence:sub(e + 1))
     end
-    return selector.highlight_term(esc_sentence, fs.html_escape(target))
-        :gsub('<span style="[^"]+">', '<span class="target">')
+    return fs.html_escape(sentence) .. " " .. string.format(span_tpl, "[" .. fs.html_escape(target) .. "]")
 end
 
 local function extract_matched_fragment(sentence, target, kind)
     if kind == "sentence" then return sentence end
-    local _, _, m = matcher.find_expression_in_text(sentence, target)
+    local _, _, m = find_match_span(sentence, target)
     return m or target
 end
 
@@ -47,7 +58,7 @@ function M.build_minerator_fields(job, ai_data)
 
     return {
         Target = fs.html_escape(target),
-        Sentence = highlight_for_notetype(job.cue.text, job.target, job.kind),
+        Sentence = highlight_with_tpl(job.cue.text, job.target, job.kind, '<span class="target">%s</span>'),
         TargetInContext = fs.html_escape(in_ctx),
         Kind = fs.html_escape(job.kind or "word"),
         Audio = "",
@@ -66,9 +77,10 @@ function M.build_minerator_fields(job, ai_data)
 end
 
 function M.build_basic_fields(job, ai_data, opts, audio_filename, snap_filename)
-    local hl_sentence = (job.kind == "sentence")
-        and fs.html_escape(job.cue.text)
-        or selector.highlight_term(fs.html_escape(job.cue.text), job.target)
+    local hl_sentence = highlight_with_tpl(
+        job.cue.text, job.target, job.kind,
+        '<span style="color: rgb(0, 255, 127); font-weight: bold;">%s</span>'
+    )
     local front_html = string.format(
         '<div style="font-size: 22px; line-height: 1.4; margin-bottom: 8px;">%s</div><br>[sound:%s]<br><img src="%s">',
         hl_sentence, audio_filename, snap_filename

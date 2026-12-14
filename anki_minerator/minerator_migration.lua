@@ -1,44 +1,26 @@
 -- minerator_migration.lua
--- Saneamento e backup de caches legados (Fase 1)
+-- Saneamento, backup e migracao de caches v1 -> v2
 
 local utils = require("mp.utils")
+local fs = require("minerator_fs")
+local stopwords = require("minerator_stopwords")
 
 local M = {}
-M.CURRENT_VERSION = 1
+M.CURRENT_VERSION = 2
 
-local function read_text(path)
-    local f = io.open(path, "r")
-    if not f then return nil end
-    local c = f:read("*all"); f:close()
-    return c
-end
-
-local function write_text(path, content)
-    local f = io.open(path, "w")
-    if not f then return false end
-    f:write(content); f:close()
-    return true
-end
-
-local function ensure_dir(path)
-    os.execute('mkdir "' .. path:gsub("/", "\\") .. '" 2>nul')
-end
-
--- Faz copia de seguranca dos JSONs atuais antes de sanitizar
 function M.backup_files(script_dir, filenames, stamp)
     local tag = stamp or os.date("%Y%m%d_%H%M%S")
-    local bdir = utils.join_path(utils.join_path(script_dir, "cache"), "backup_" .. tag)
-    ensure_dir(utils.join_path(script_dir, "cache"))
-    ensure_dir(bdir)
+    local cache_dir = fs.get_cache_dir(script_dir)
+    local bdir = utils.join_path(cache_dir, "backup_" .. tag)
+    fs.ensure_dir(bdir)
     for _, name in ipairs(filenames) do
         local src = utils.join_path(script_dir, name)
-        local content = read_text(src)
-        if content then write_text(utils.join_path(bdir, name), content) end
+        local content = fs.read_text(src)
+        if content then fs.write_atomic(utils.join_path(bdir, name), content) end
     end
     return bdir
 end
 
--- Remove tokens com digitos ou de 1 letra invalida da lista de vocabulario
 function M.sanitize_vocab_list(list)
     if type(list) ~= "table" then return {} end
     local clean, seen = {}, {}
@@ -54,20 +36,35 @@ function M.sanitize_vocab_list(list)
     return clean
 end
 
--- Limpa vazamentos ("Synonyms:", "Expression Breakdown:") e deduplica sentidos
+local function clean_single_sense(s)
+    local dec = s:gsub("&quot;", '"'):gsub("&#39;", "'"):gsub("&apos;", "'"):gsub("&amp;", "&")
+    dec = dec:gsub("^%s*\240\159\145\137%s*", ""):gsub("^%s*\226\158\161\239\184\143?%s*", ""):gsub("^%s*>%s*", "")
+    local trimmed = dec:gsub("%s*[Ss]ynonyms%s*:.*$", "")
+        :gsub("%s*[Ee]xpression%s+[Bb]reakdown%s*:.*$", "")
+        :gsub("%s*•.*$", "")
+        :match("^%s*(.-)%s*$") or ""
+    if #trimmed <= 2 or trimmed:match(":$") then return "" end
+    return trimmed
+end
+
+local function count_words(s)
+    local n = 0
+    for _ in tostring(s):gmatch("%S+") do n = n + 1 end
+    return n
+end
+
+-- Limpa vazamentos, entidades HTML, cabecalhos truncados e chaves invalidas
 function M.sanitize_senses_map(senses)
     if type(senses) ~= "table" then return {} end
     local clean = {}
     for k, arr in pairs(senses) do
-        if type(arr) == "table" then
+        local key = tostring(k or ""):lower():match("^%s*(.-)%s*$") or ""
+        if type(arr) == "table" and key ~= "" and not stopwords.is_function_word(key) and count_words(key) <= 6 then
             local seen, out = {}, {}
             for _, s in ipairs(arr) do
                 if type(s) == "string" then
-                    local trimmed = s:gsub("%s*[Ss]ynonyms%s*:.*$", "")
-                        :gsub("%s*[Ee]xpression%s+[Bb]reakdown%s*:.*$", "")
-                        :gsub("%s*•.*$", "")
-                        :match("^%s*(.-)%s*$") or ""
-                    if #trimmed > 2 and not seen[trimmed:lower()] then
+                    local trimmed = clean_single_sense(s)
+                    if trimmed ~= "" and not seen[trimmed:lower()] then
                         seen[trimmed:lower()] = true
                         table.insert(out, trimmed)
                     end
@@ -80,40 +77,42 @@ function M.sanitize_senses_map(senses)
 end
 
 function M.read_meta(meta_path)
-    local raw = read_text(meta_path)
-    if not raw then return {} end
-    local data = utils.parse_json(raw)
-    return (type(data) == "table") and data or {}
+    return fs.read_json(meta_path) or {}
 end
 
 function M.write_meta(meta_path, meta)
-    return write_text(meta_path, utils.format_json(meta or {}) or "{}")
+    return fs.write_json(meta_path, meta or {})
 end
 
--- Executa migracao unica para caches anteriores a schema_version = 1
-function M.run_if_needed(script_dir, vocab_path, senses_path, meta_path)
+local function sanitize_v2_caches(vocab_v2, senses_v2, manual_new, manual_legacy)
+    local v2 = vocab_v2 and fs.read_json(vocab_v2)
+    if type(v2) == "table" and v2.version == 2 then
+        v2.targets = M.sanitize_vocab_list(v2.targets or {})
+        v2.context = M.sanitize_vocab_list(v2.context or {})
+        fs.write_json(vocab_v2, v2)
+    end
+    local s2 = senses_v2 and fs.read_json(senses_v2)
+    if type(s2) == "table" then fs.write_json(senses_v2, M.sanitize_senses_map(s2)) end
+
+    if manual_new and manual_legacy and not fs.read_text(manual_new) then
+        local leg = fs.read_json(manual_legacy)
+        if type(leg) == "table" then fs.write_json(manual_new, leg) end
+    end
+end
+
+function M.run_if_needed(script_dir, vocab_path, senses_path, meta_path, extra)
     local meta = M.read_meta(meta_path)
     if (meta.schema_version or 0) >= M.CURRENT_VERSION then
         return meta.needs_full_sync == true
     end
 
     M.backup_files(script_dir, { "vocab_cache.json", "senses_cache.json", "manual_known_cache.json", "sync_meta.json" })
+    local vlist = vocab_path and fs.read_json(vocab_path)
+    if type(vlist) == "table" then fs.write_json(vocab_path, M.sanitize_vocab_list(vlist)) end
+    local smap = senses_path and fs.read_json(senses_path)
+    if type(smap) == "table" then fs.write_json(senses_path, M.sanitize_senses_map(smap)) end
 
-    local vraw = read_text(vocab_path)
-    if vraw then
-        local vlist = utils.parse_json(vraw)
-        if type(vlist) == "table" then
-            write_text(vocab_path, utils.format_json(M.sanitize_vocab_list(vlist)) or "[]")
-        end
-    end
-
-    local sraw = read_text(senses_path)
-    if sraw then
-        local smap = utils.parse_json(sraw)
-        if type(smap) == "table" then
-            write_text(senses_path, utils.format_json(M.sanitize_senses_map(smap)) or "{}")
-        end
-    end
+    if extra then sanitize_v2_caches(extra.vocab_v2, extra.senses_v2, extra.manual_new, extra.manual_legacy) end
 
     meta.schema_version = M.CURRENT_VERSION
     meta.needs_full_sync = true

@@ -1,5 +1,5 @@
 -- minerator_subparser.lua
--- Parser unificado de legendas SRT, VTT e ASS agrupado por cue (com timestamps)
+-- Parser unificado de legendas SRT, VTT e ASS agrupado por cue (com consolidacao)
 
 local mp = require("mp")
 local cleaner = require("minerator_cleaner")
@@ -9,18 +9,13 @@ local fs = require("minerator_fs")
 
 local M = {}
 
--- Converte timestamp SRT (00:01:23,450), VTT (01:23.450) ou ASS (0:01:23.45) em segundos
 function M.parse_time(ts)
     if not ts or ts == "" then return nil end
     local s = ts:match("^%s*(.-)%s*$"):gsub(",", ".")
     local h, m, sec = s:match("^(%d+):(%d+):([%d%.]+)$")
-    if h then
-        return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(sec)
-    end
+    if h then return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(sec) end
     m, sec = s:match("^(%d+):([%d%.]+)$")
-    if m then
-        return tonumber(m) * 60 + tonumber(sec)
-    end
+    if m then return tonumber(m) * 60 + tonumber(sec) end
     return nil
 end
 
@@ -41,15 +36,31 @@ local function split_ass_fields(line, count)
 end
 
 local function parse_ass_format(fmt_line)
-    local cols = {}
-    local list = fmt_line:gsub("^Format:%s*", "")
-    local idx = 0
+    local cols, list, idx = {}, fmt_line:gsub("^Format:%s*", ""), 0
     for col in list:gmatch("[^,]+") do
         idx = idx + 1
-        local name = col:match("^%s*(.-)%s*$"):lower()
-        cols[name] = idx
+        cols[col:match("^%s*(.-)%s*$"):lower()] = idx
     end
     return cols, idx
+end
+
+-- Consolida cues identicos adjacentes (typesetting) e falas simultaneas distintas
+local function consolidate_cues(cues)
+    table.sort(cues, function(a, b) return a.start < b.start end)
+    local out = {}
+    for _, c in ipairs(cues) do
+        local prev = out[#out]
+        if prev and prev.text == c.text and c.start <= prev.finish + 0.25 then
+            prev.finish = math.max(prev.finish, c.finish)
+        elseif prev and math.abs(c.start - prev.start) < 0.05 and math.abs(c.finish - prev.finish) < 0.15 then
+            if not prev.text:find(c.text, 1, true) then
+                prev.text = prev.text .. " " .. c.text
+            end
+        else
+            table.insert(out, c)
+        end
+    end
+    return out
 end
 
 function M.parse_ass(content)
@@ -65,26 +76,24 @@ function M.parse_ass(content)
         elseif in_events and line:match("^Format:") then
             cols, col_count = parse_ass_format(line)
         elseif in_events and line:match("^Dialogue:") then
-            local body = line:gsub("^Dialogue:%s*", "")
-            local parts = split_ass_fields(body, col_count)
+            local parts = split_ass_fields(line:gsub("^Dialogue:%s*", ""), col_count)
             local raw_text = parts[cols.text or col_count] or ""
             if not is_ass_drawing(raw_text) then
                 local start_t = M.parse_time(parts[cols.start or 2])
                 local end_t = M.parse_time(parts[cols["end"] or 3])
-                local txt = cleaner.clean_cue_text(raw_text:gsub("\\[Nn]", " "):gsub("\\h", " "))
+                local txt = cleaner.clean_cue_text(raw_text:gsub("\\[Nn]", "\n"):gsub("\\h", " "))
                 if start_t and txt ~= "" and #txt > 1 then
                     table.insert(cues, { start = start_t, finish = end_t or (start_t + 2.0), text = txt })
                 end
             end
         end
     end
-    table.sort(cues, function(a, b) return a.start < b.start end)
-    return cues
+    return consolidate_cues(cues)
 end
 
 local function flush_srt_block(cues, start_t, end_t, lines)
     if not start_t or #lines == 0 then return end
-    local clean = cleaner.clean_cue_text(table.concat(lines, " "))
+    local clean = cleaner.clean_cue_text(table.concat(lines, "\n"))
     if clean ~= "" and #clean > 1 then
         table.insert(cues, { start = start_t, finish = end_t or (start_t + 2.0), text = clean })
     end
@@ -107,8 +116,7 @@ function M.parse_srt_vtt(content)
             table.insert(lines, trimmed)
         end
     end
-    table.sort(cues, function(a, b) return a.start < b.start end)
-    return cues
+    return consolidate_cues(cues)
 end
 
 function M.parse(content, ext_hint)

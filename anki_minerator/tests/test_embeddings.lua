@@ -53,4 +53,29 @@ return function(T)
         T.eq(n, 0)
         T.eq(exprs[1].is_new_sense, nil)
     end)
+
+    T.test("embeddings: LLM polysemy judge handles cross-lingual EN/PT senses", function()
+        local exprs = {
+            { canonical = "pick up", matchedText = "pick up", sense = "answer a call", cue_text = "Pick up the phone." },
+            { canonical = "get off", matchedText = "got off", sense = "finish work for the day", cue_text = "I got off at five." }
+        }
+        local senses = {
+            ["pick up"] = { "Adquirir ou levantar algo fisicamente." },
+            ["get off"] = { "Terminar o expediente de trabalho." }
+        }
+        local known = { ["pick up"] = true, ["get off"] = true }
+        proc.set_runner(function()
+            local body = utils.format_json({
+                candidates = { { content = { parts = { {
+                    text = '{"decisions":[{"index":1,"is_new_sense":true},{"index":2,"is_new_sense":false}]}'
+                } } } } }
+            })
+            return { status = 0, stdout = body .. "\n200" }
+        end)
+        local n = embeddings.annotate_polysemy(exprs, senses, known, "KEY", { cache = {} })
+        proc.set_runner(nil)
+        T.eq(n, 2)
+        T.eq(exprs[1].is_new_sense, true)
+        T.eq(exprs[2].is_new_sense, false)
+    end)
 end

@@ -37,7 +37,7 @@ M.DEFAULTS = {
     image_quality = 80,
     lemmatize = true,
     gemini_embedding_model = "gemini-embedding-001",
-    sense_similarity_threshold = 0.78,
+    sense_similarity_threshold = 0.88,
     preview_before_add = true,
     -- Atalhos configuraveis
     key_mine = "m",
@@ -101,7 +101,6 @@ end
 
 function M.load(script_dir)
     local opts = M.copy_defaults()
-    options.read_options(opts, "anki_minerator")
     local conf_path = utils.join_path(script_dir, "anki_minerator.conf")
     local f = io.open(conf_path, "r")
     if f then
@@ -109,6 +108,7 @@ function M.load(script_dir)
         f:close()
         M.parse_conf_text(content, opts)
     end
+    options.read_options(opts, "anki_minerator")
     return opts
 end
 

@@ -3,6 +3,8 @@
 
 local subparser = require("minerator_subparser")
 local analyzer = require("minerator_analyzer")
+local classifier = require("minerator_classifier")
+local selector = require("minerator_selector")
 local proc = require("minerator_proc")
 local fs = require("minerator_fs")
 local utils = require("mp.utils")
@@ -88,5 +90,65 @@ Dialogue: 0,0:00:06.00,0:00:07.00,Signs,,0,0,0,,{\p1}m 0 0 l 100 0 100 100
         T.eq(analyzer.active_expressions[1].cue_start, 12.0)
         T.contains(cpath:gsub("\\", "/"), "cache/expressions/")
         analyzer.active_expressions = {}
+    end)
+
+    T.test("polysemy e2e: is_new_sense flows from analyzer to violet ASS and selector candidate", function()
+        classifier.known_words = { ["pick"] = true, ["up"] = true, ["pick up"] = true, ["phone"] = true }
+        classifier.manual_known = {}
+        classifier.postponed = {}
+        classifier.known_senses = { ["pick up"] = { "lift from surface" } }
+        analyzer.known_multiwords = {}
+        analyzer.active_expressions = {
+            { canonical = "pick up", matchedText = "Pick up", type = "phrasal_verb", sense = "answer phone", is_new_sense = true, cue_start = 20.0 }
+        }
+        local exprs = analyzer.find_expressions_in_sentence("Pick up the phone.", classifier.known_words, {}, 20.1, true)
+        T.eq(#exprs, 1)
+        T.eq(exprs[1].is_new_sense, true)
+
+        local ass = classifier.format_ass_line("Pick up the phone.", 28, exprs)
+        T.contains(ass, "&HFF88B3&")
+
+        local cands = selector.extract_candidates("Pick up the phone.", classifier.known_words, exprs)
+        T.eq(cands[1].canonical, "pick up")
+        T.eq(cands[1].type, "new_sense")
+        analyzer.active_expressions = {}
+    end)
+
+    T.test("analyzer: filters single-word and trivial A1 expressions from AI output", function()
+        local srt_p = fs.temp_filepath("sub_flt", "srt")
+        fs.write_atomic(srt_p, "1\n00:00:02,000 --> 00:00:04,000\nTell me to extract and calm down.\n")
+        proc.set_runner(function()
+            local resp = utils.format_json({
+                candidates = { { content = { parts = { {
+                    text = '[{"canonical":"extract","matchedText":"extract","sense":"remove","type":"collocation","line":1},{"canonical":"tell me","matchedText":"Tell me","sense":"inform","type":"collocation","line":1},{"canonical":"calm down","matchedText":"calm down","sense":"relax","type":"phrasal_verb","line":1}]'
+                } } } } }
+            })
+            return { status = 0, stdout = resp .. "\n200" }
+        end)
+        local vid_fake = fs.temp_filepath("fake_vid_flt", "mkv")
+        local ok = analyzer.analyze_video_subtitles(vid_fake, srt_p, "KEY123", "m1")
+        proc.set_runner(nil)
+        os.remove(srt_p)
+        local cpath = analyzer.get_cache_filepath(vid_fake)
+        if cpath then os.remove(cpath) end
+        T.truthy(ok)
+        T.eq(#analyzer.active_expressions, 1)
+        T.eq(analyzer.active_expressions[1].canonical, "calm down")
+        analyzer.active_expressions = {}
+    end)
+
+    T.test("subparser: deduplicates adjacent identical ASS typesetting cues and cleans 2nd line speaker", function()
+        local ass = [[
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:01.50,Sign,,0,0,0,,Warning Sign
+Dialogue: 0,0:00:01.50,0:00:02.00,Sign,,0,0,0,,Warning Sign
+Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,JOHN: Hi!\NMARY: Hold on!
+]]
+        local cues = subparser.parse(ass, ".ass")
+        T.eq(#cues, 2)
+        T.eq(cues[1].text, "Warning Sign")
+        T.eq(cues[1].finish, 2.0)
+        T.eq(cues[2].text, "Hi! Hold on!")
     end)
 end

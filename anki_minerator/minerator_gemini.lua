@@ -1,5 +1,5 @@
 -- minerator_gemini.lua
--- Gerador estruturado de cartoes (JSON Schema) com Google Gemini API
+-- Cliente unificado e gerador estruturado (JSON Schema) com Google Gemini API
 
 local mp = require("mp")
 local utils = require("mp.utils")
@@ -7,29 +7,26 @@ local msg = require("mp.msg")
 local proc = require("minerator_proc")
 local http = require("minerator_http")
 local fs = require("minerator_fs")
+local prompts = require("minerator_prompts")
 
 local M = {}
 
 M.default_model = "gemini-3.5-flash-lite"
 M.cached_api_key = nil
 M._no_thinking_models = {}
+M.RESPONSE_SCHEMA = prompts.CARD_SCHEMA
+M.build_card_prompt = prompts.build_card_prompt
 
-local RETRY_NEXT_STATUS = { [404] = true, [429] = true, [500] = true, [503] = true, [504] = true }
-
-M.RESPONSE_SCHEMA = {
-    type = "OBJECT",
-    required = { "ipa", "meaning", "sense" },
-    properties = {
-        ipa = { type = "STRING" },
-        meaning = { type = "STRING" },
-        synonyms = { type = "ARRAY", items = { type = "STRING" } },
-        context_meaning = { type = "STRING" },
-        nuance = { type = "STRING" },
-        culture = { type = "STRING" },
-        sense = { type = "STRING" },
-        other_expressions = { type = "ARRAY", items = { type = "STRING" } }
-    }
+local RETRY_NEXT_STATUS = {
+    [404] = true, [408] = true, [429] = true,
+    [500] = true, [502] = true, [503] = true, [504] = true
 }
+
+local function non_empty(s)
+    if type(s) ~= "string" then return nil end
+    local t = s:match("^%s*(.-)%s*$")
+    return (t and t ~= "") and t or nil
+end
 
 function M.sanitize_api_key(raw_key)
     if not raw_key then return "" end
@@ -71,42 +68,6 @@ function M.save_debug_log(action, payload_str, response_str, error_info, api_key
     })
 end
 
-function M.build_card_prompt(expression, sentence, kind)
-    if kind == "sentence" then
-        return string.format([[You are an expert English lexicographer creating high-yield Anki flashcards for an advanced learner.
-Explain the FULL SENTENCE below in context.
-
-Original Sentence: "%s"
-
-STRICT REQUIREMENTS:
-- Strictly monolingual in English (no Portuguese). Plain text values only (no HTML tags).
-- ipa: phonetic rhythm or key phrase IPA.
-- meaning: clear explanation of the full sentence in English.
-- synonyms: array of 2-3 natural English paraphrases.
-- context_meaning: what the speaker implies in this situation.
-- nuance: tone and register (informal, colloquial, sarcastic, formal, etc.).
-- culture: idiomatic structure or cultural background.
-- other_expressions: array of idioms/phrasal verbs present in the sentence (or empty array).
-- sense: concise 2-4 word summary of the core idea.]], sentence)
-    end
-    return string.format([[You are an expert English lexicographer creating high-yield Anki flashcards for an advanced learner.
-Analyze the target expression in context.
-
-Target Expression: "%s"
-Original Sentence: "%s"
-
-STRICT REQUIREMENTS:
-- Strictly monolingual in English (no Portuguese). Plain text values only (no HTML tags).
-- ipa: phonetic transcription of the target expression.
-- meaning: clear dictionary-style definition in English.
-- synonyms: array of 2-4 English synonyms.
-- context_meaning: exact meaning in this specific sentence.
-- nuance: tone and register (informal, colloquial, formal, literary, etc.).
-- culture: origins or real-world usage notes.
-- other_expressions: array of other idioms/phrasal verbs in the sentence (or empty array).
-- sense: concise 2-4 word core meaning used for polysemy matching.]], expression, sentence)
-end
-
 local function normalize_string_list(val)
     local out = {}
     if type(val) == "table" then
@@ -123,13 +84,7 @@ local function normalize_string_list(val)
     return out
 end
 
-function M.parse_structured_response(raw_text)
-    if not raw_text or raw_text == "" then return nil, "Texto vazio" end
-    local clean = raw_text:gsub("^```[a-zA-Z]*\r?\n", ""):gsub("\r?\n```%s*$", "")
-    local data, err = utils.parse_json(clean)
-    if not data or type(data) ~= "table" then
-        return nil, "JSON invalido do Gemini: " .. tostring(err)
-    end
+local function normalize_card_table(data)
     return {
         ipa = tostring(data.ipa or ""),
         meaning = tostring(data.meaning or ""),
@@ -139,7 +94,17 @@ function M.parse_structured_response(raw_text)
         culture = tostring(data.culture or ""),
         sense = tostring(data.sense or ""),
         other_expressions = normalize_string_list(data.other_expressions)
-    }, nil
+    }
+end
+
+function M.parse_structured_response(raw_text)
+    if not raw_text or raw_text == "" then return nil, "Texto vazio" end
+    local clean = raw_text:gsub("^```[a-zA-Z]*\r?\n", ""):gsub("\r?\n```%s*$", "")
+    local data, err = utils.parse_json(clean)
+    if not data or type(data) ~= "table" then
+        return nil, "JSON invalido do Gemini: " .. tostring(err)
+    end
+    return normalize_card_table(data), nil
 end
 
 function M.structured_to_plain_text(d, heading)
@@ -196,15 +161,19 @@ function M.build_model_list(preferred, fallback_csv)
     return list
 end
 
-local function build_payload_json(prompt, use_thinking, thinking_level, use_schema)
+local function build_payload_json(prompt, schema, use_thinking, thinking_level, model_name, temperature)
     local gen_cfg = {
-        temperature = 0.2,
-        maxOutputTokens = 1024,
+        temperature = tonumber(temperature) or 0.2,
+        maxOutputTokens = 1536,
         responseMimeType = "application/json"
     }
-    if use_schema ~= false then gen_cfg.responseSchema = M.RESPONSE_SCHEMA end
+    if schema ~= false and type(schema) == "table" then gen_cfg.responseSchema = schema end
     if use_thinking and (thinking_level == "minimal" or thinking_level == "off") then
-        gen_cfg.thinkingConfig = { thinkingBudget = 0 }
+        if tostring(model_name or ""):match("^gemini%-3") then
+            gen_cfg.thinkingConfig = { thinkingLevel = "MINIMAL" }
+        else
+            gen_cfg.thinkingConfig = { thinkingBudget = 0 }
+        end
     end
     return utils.format_json({
         contents = { { parts = { { text = prompt } } } },
@@ -212,60 +181,99 @@ local function build_payload_json(prompt, use_thinking, thinking_level, use_sche
     })
 end
 
-local function call_model_once(model, prompt, clean_key, thinking_level)
+local function call_model_once(model, prompt, schema, clean_key, thinking_level, timeout_s, temperature)
     local url = string.format("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model)
     local headers = { ["x-goog-api-key"] = clean_key }
     local use_thinking = (thinking_level == "minimal" or thinking_level == "off") and not M._no_thinking_models[model]
-    local json_body = build_payload_json(prompt, use_thinking, thinking_level, true)
-    local resp = http.post_json(url, json_body, { headers = headers, timeout = 15 })
+    local json_body = build_payload_json(prompt, schema, use_thinking, thinking_level, model, temperature)
+    local resp = http.post_json(url, json_body, { headers = headers, timeout = timeout_s or 15 })
 
-    if resp.status == 400 and use_thinking then
+    if resp.status == 400 and use_thinking and (resp.body or ""):lower():find("thinking") then
         M._no_thinking_models[model] = true
-        json_body = build_payload_json(prompt, false, thinking_level, true)
-        resp = http.post_json(url, json_body, { headers = headers, timeout = 15 })
+        json_body = build_payload_json(prompt, schema, false, thinking_level, model, temperature)
+        resp = http.post_json(url, json_body, { headers = headers, timeout = timeout_s or 15 })
     end
-    if resp.status == 400 then
-        json_body = build_payload_json(prompt, false, thinking_level, false)
-        resp = http.post_json(url, json_body, { headers = headers, timeout = 15 })
+    if resp.status == 400 and schema and ((resp.body or ""):lower():find("schema") or (resp.body or ""):lower():find("responsemimetype")) then
+        json_body = build_payload_json(prompt, false, false, thinking_level, model, temperature)
+        resp = http.post_json(url, json_body, { headers = headers, timeout = timeout_s or 15 })
     end
-    if resp.status == 0 then
-        resp = http.post_json(url, json_body, { headers = headers, timeout = 15 })
+    if resp.status == 0 and not resp.timeout and not resp.offline and resp.curl_exit ~= -1 then
+        resp = http.post_json(url, json_body, { headers = headers, timeout = timeout_s or 15 })
     end
     return resp, json_body
 end
 
-function M.generate_card_structured(expression, sentence, api_key, opts)
+local function extract_candidate_json(resp_body)
+    local data = utils.parse_json(resp_body)
+    local text = data and data.candidates and #data.candidates > 0
+        and data.candidates[1].content and data.candidates[1].content.parts
+        and data.candidates[1].content.parts[1].text
+    if not text or text == "" then return nil, nil, "Resposta vazia do Gemini" end
+    local clean = text:gsub("^```[a-zA-Z]*\r?\n", ""):gsub("\r?\n```%s*$", "")
+    local parsed, perr = utils.parse_json(clean)
+    if not parsed or type(parsed) ~= "table" then
+        return nil, clean, "JSON invalido do Gemini: " .. tostring(perr)
+    end
+    return parsed, clean, nil
+end
+
+local function format_api_error(model, resp)
+    local data = utils.parse_json(resp.body or "")
+    local msg_api = data and data.error and non_empty(data.error.message)
+    local detail = msg_api or non_empty(resp.err) or ("HTTP " .. tostring(resp.status))
+    return string.format("(%s) %s", model, detail)
+end
+
+-- Cliente JSON unificado com fallback inteligente e backoff para 429
+function M.call_generate_json(prompt, schema, api_key, opts)
     opts = opts or {}
     local clean_key = M.resolve_api_key(api_key)
-    if clean_key == "" then return nil, "Chave Gemini vazia (conf ou GEMINI_API_KEY)" end
+    if clean_key == "" then return nil, nil, "Chave Gemini vazia (conf ou GEMINI_API_KEY)", nil end
 
-    local prompt = M.build_card_prompt(expression, sentence, opts.kind)
     local models = M.build_model_list(opts.gemini_model or M.default_model, opts.gemini_fallback_models)
-    local last_err = nil
+    local log_act, last_err = opts.log_action or "card", nil
 
     for _, model in ipairs(models) do
-        local resp, json_body = call_model_once(model, prompt, clean_key, opts.gemini_thinking_level or "minimal")
+        local resp, json_body = call_model_once(model, prompt, schema, clean_key,
+            opts.gemini_thinking_level or "minimal", opts.timeout or 15, opts.temperature)
         if resp.status == 200 and resp.body ~= "" then
-            local data = utils.parse_json(resp.body)
-            local text = data and data.candidates and #data.candidates > 0
-                and data.candidates[1].content and data.candidates[1].content.parts
-                and data.candidates[1].content.parts[1].text
-            local parsed, perr = M.parse_structured_response(text)
+            local parsed, clean, perr = extract_candidate_json(resp.body)
             if parsed then
-                M.save_debug_log("card", json_body, resp.body, nil, clean_key)
-                return parsed, nil, model
+                M.save_debug_log(log_act, json_body, resp.body, nil, clean_key)
+                return parsed, clean, nil, model
             end
-            last_err = perr or "Resposta sem conteudo estruturado"
+            last_err = string.format("(%s) %s", model, tostring(perr))
+            M.save_debug_log(log_act, json_body, resp.body, last_err, clean_key)
         else
-            local data = utils.parse_json(resp.body or "")
-            local api_msg = data and data.error and data.error.message or resp.err or ("HTTP " .. tostring(resp.status))
-            last_err = string.format("(%s) %s", model, tostring(api_msg))
-            M.save_debug_log("card", json_body, resp.body, last_err, clean_key)
-            if resp.status == 0 or not RETRY_NEXT_STATUS[resp.status] then break end
+            last_err = format_api_error(model, resp)
+            M.save_debug_log(log_act, json_body, resp.body, last_err, clean_key)
+            if resp.status == 429 then
+                proc.sleep(1.2)
+            elseif resp.status == 0 then
+                if resp.offline then break end
+            elseif not RETRY_NEXT_STATUS[resp.status] then
+                break
+            end
         end
     end
-    msg.warn("Gemini falhou: " .. tostring(last_err))
-    return nil, last_err or "Nenhum modelo Gemini respondeu", nil
+    return nil, nil, last_err or "Nenhum modelo Gemini respondeu", nil
+end
+
+function M.generate_card_structured(expression, sentence, api_key, opts)
+    opts = opts or {}
+    local prompt = prompts.build_card_prompt(expression, sentence, opts.kind)
+    local parsed, _, err, used = M.call_generate_json(prompt, prompts.CARD_SCHEMA, api_key, {
+        gemini_model = opts.gemini_model,
+        gemini_fallback_models = opts.gemini_fallback_models,
+        gemini_thinking_level = opts.gemini_thinking_level,
+        log_action = "card",
+        timeout = opts.timeout or 15
+    })
+    if not parsed then
+        msg.warn("Gemini falhou: " .. tostring(err))
+        return nil, err, nil
+    end
+    return normalize_card_table(parsed), nil, used
 end
 
 return M

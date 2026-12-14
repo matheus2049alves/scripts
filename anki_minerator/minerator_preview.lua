@@ -3,6 +3,7 @@
 
 local mp = require("mp")
 local msg = require("mp.msg")
+local cleaner = require("minerator_cleaner")
 
 local M = {}
 
@@ -34,21 +35,23 @@ function M.close()
 end
 
 local function trunc(str, max_len)
-    local s = tostring(str or ""):gsub("[\r\n]+", " ")
+    local s = cleaner.ass_escape(str or "")
     if #s <= max_len then return s end
     return s:sub(1, max_len - 3) .. "..."
 end
 
-function M.format_ass(job, ai_data)
+function M.format_ass(job, ai_data, ai_err)
     local d = ai_data or {}
+    local meaning_txt = (d.meaning and d.meaning ~= "") and d.meaning
+        or (ai_err and ("[IA falhou: " .. tostring(ai_err) .. "]") or "[IA indisponivel]")
     local lines = {
         "{\\an5\\fs20\\b1\\bord2\\3c&H000000&\\shad1\\1c&HFFFFFF&}",
         "{\\1c&H8BD4C8&}════════════════════════════════════════════════════{\\1c&HFFFFFF&}\\N",
         string.format("  {\\1c&H79BAE6&}PREVIA DO CARD{\\1c&HFFFFFF&}  [%s]  {\\1c&HE6BA79&}%s{\\1c&HFFFFFF&}\\N",
-            tostring(job.kind or "word"), trunc(job.target, 45)),
+            trunc(job.kind or "word", 20), trunc(job.target, 45)),
         "{\\1c&H8BD4C8&}────────────────────────────────────────────────────{\\1c&HFFFFFF&}\\N",
         string.format("  {\\1c&HBDCCC8&}Frase:{\\1c&HFFFFFF&} %s\\N", trunc(job.cue.text, 85)),
-        string.format("  {\\1c&HBDCCC8&}Meaning:{\\1c&HFFFFFF&} %s\\N", trunc(d.meaning ~= "" and d.meaning or "[IA indisponivel]", 85)),
+        string.format("  {\\1c&HBDCCC8&}Meaning:{\\1c&HFFFFFF&} %s\\N", trunc(meaning_txt, 85)),
         string.format("  {\\1c&HBDCCC8&}Context:{\\1c&HFFFFFF&} %s\\N", trunc(d.context_meaning, 85)),
         string.format("  {\\1c&HBDCCC8&}Sense:{\\1c&HFF88B3&} %s{\\1c&HFFFFFF&}\\N", trunc(d.sense, 50)),
         "{\\1c&H8BD4C8&}────────────────────────────────────────────────────{\\1c&HFFFFFF&}\\N",
@@ -75,12 +78,15 @@ local function prompt_new_target(current_target, done_cb)
     })
 end
 
-function M.await_decision(job, ai_data)
-    if M._mock_handler then return M._mock_handler(job, ai_data) end
+function M.await_decision(job, ai_data, ai_err)
+    if M._mock_handler then return M._mock_handler(job, ai_data, ai_err) end
     local co = assert(coroutine.running(), "preview.await_decision requer coroutine")
     if M.active then M.close() end
+    local was_paused = mp.get_property_bool("pause")
+    mp.set_property_bool("pause", true)
+
     M.active = true
-    M.overlay.data = M.format_ass(job, ai_data)
+    M.overlay.data = M.format_ass(job, ai_data, ai_err)
     M.overlay:update()
 
     local resolved = false
@@ -88,6 +94,7 @@ function M.await_decision(job, ai_data)
         if resolved then return end
         resolved = true
         M.close()
+        mp.set_property_bool("pause", was_paused == true)
         local ok_r, err = coroutine.resume(co, decision)
         if not ok_r then msg.error("preview resume: " .. tostring(err)) end
     end

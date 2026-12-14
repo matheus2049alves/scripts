@@ -36,4 +36,13 @@ return function(T)
         T.list_not_contains(words, "b")
         T.list_not_contains(words, "c")
     end)
+
+    T.test("cleaner: preserves words across inline tags, strips lowercase SDH and music lines", function()
+        T.eq(cleaner.clean_cue_text("un<i>freaking</i>believable and {\\i1}Wait{\\i0}ing"), "unfreakingbelievable and Waiting")
+        T.eq(cleaner.clean_cue_text("<i>foo</i> &mdash; bar"), "foo - bar")
+        T.eq(cleaner.clean_cue_text("(sighs) Stop it. (in Spanish)"), "Stop it.")
+        T.eq(cleaner.clean_cue_text("♪ We are the champions ♪"), "")
+        T.eq(cleaner.clean_cue_text("English - SDH"), "")
+        T.eq(cleaner.clean_cue_text("JOHN: Hi!\nMARY: Hold on!"), "Hi! Hold on!")
+    end)
 end

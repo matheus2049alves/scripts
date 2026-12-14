@@ -44,4 +44,18 @@ return function(T)
         T.eq(fs.mask_secret("AIzaSyD123456789XYZ"), "AIza...XYZ")
         T.eq(fs.mask_secret("short"), "***")
     end)
+
+    T.test("config: script anki_minerator.conf does not override script-opts precedence", function()
+        local tmp_dir = fs.temp_filepath("cfg_dir", "d")
+        fs.ensure_dir(tmp_dir)
+        fs.write_atomic(tmp_dir .. "\\anki_minerator.conf", "font_size=22\n")
+        local options = require("mp.options")
+        local orig_read = options.read_options
+        options.read_options = function(t) t.font_size = 40 end
+        local loaded = config.load(tmp_dir)
+        options.read_options = orig_read
+        os.remove(tmp_dir .. "\\anki_minerator.conf")
+        os.remove(tmp_dir)
+        T.eq(loaded.font_size, 40)
+    end)
 end

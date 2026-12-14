@@ -53,6 +53,20 @@ function M.pop_mined()
     return table.remove(M.mined_stack)
 end
 
+local function remove_sense_entry(vocab_mod, skey, target_sense)
+    local list = (skey ~= "") and vocab_mod.senses[skey] or nil
+    if not list or #list == 0 then return end
+    if type(target_sense) == "string" and target_sense ~= "" then
+        local low = target_sense:lower()
+        for i = #list, 1, -1 do
+            if tostring(list[i]):lower() == low then table.remove(list, i); break end
+        end
+    elseif target_sense == nil then
+        table.remove(list)
+    end
+    if #list == 0 then vocab_mod.senses[skey] = nil end
+end
+
 -- Desfaz ultimo card com confirmacao em dois toques dentro de 4s
 function M.undo_last(anki_mod, vocab_mod, classifier, paths, opts, on_done)
     local top = M.peek_mined()
@@ -80,14 +94,11 @@ function M.undo_last(anki_mod, vocab_mod, classifier, paths, opts, on_done)
     M.pop_mined()
     if top.kind ~= "sentence" then
         local tnorm = cleaner.normalize_item(top.target or "")
-        if tnorm ~= "" and top.kind ~= "new_sense" then vocab_mod.targets[tnorm] = nil end
+        if tnorm ~= "" and top.kind ~= "new_sense" and top.added_target ~= false then vocab_mod.targets[tnorm] = nil end
         local cnorm = cleaner.normalize_item(top.canonical or "")
-        if cnorm ~= "" and top.kind ~= "new_sense" then vocab_mod.targets[cnorm] = nil end
+        if cnorm ~= "" and top.kind ~= "new_sense" and top.added_canonical ~= false then vocab_mod.targets[cnorm] = nil end
         local skey = (cnorm ~= "" and cnorm) or tnorm
-        if skey ~= "" and vocab_mod.senses[skey] and #vocab_mod.senses[skey] > 0 then
-            table.remove(vocab_mod.senses[skey])
-            if #vocab_mod.senses[skey] == 0 then vocab_mod.senses[skey] = nil end
-        end
+        remove_sense_entry(vocab_mod, skey, top.added_sense)
         vocab_mod.save(paths.vocab_v2, paths.senses_v2)
         vocab_mod.sync_to_classifier(classifier, opts.context_words_as_known)
     end

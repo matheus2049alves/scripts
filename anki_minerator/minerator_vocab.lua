@@ -11,6 +11,10 @@ M.targets = {}
 M.context = {}
 M.senses = {}
 
+function M.new_store()
+    return { targets = {}, context = {}, senses = {} }
+end
+
 local function add_to_set(set_tbl, word)
     if not word or word == "" then return false end
     if not set_tbl[word] then set_tbl[word] = true; return true end
@@ -29,32 +33,56 @@ function M.reset()
     M.context = {}
 end
 
-function M.add_target(term)
+function M.add_target_to(store, term)
     local norm = cleaner.normalize_item(term)
     if norm == "" or norm:find("%d") then return false end
-    return add_to_set(M.targets, norm)
+    return add_to_set(store.targets, norm)
 end
 
-function M.add_context_word(word)
+function M.add_context_to(store, word)
     local norm = cleaner.normalize_word(word)
     if norm == "" or norm:find("%d") or (#norm == 1 and norm ~= "a" and norm ~= "i") then return false end
-    return add_to_set(M.context, norm)
+    return add_to_set(store.context, norm)
 end
 
-function M.add_sense(term, meaning)
+function M.add_sense_to(store, term, meaning)
     if not term or term == "" or not meaning then return false end
     local trimmed = tostring(meaning):match("^%s*(.-)%s*$") or ""
     if trimmed == "" then return false end
     local key = cleaner.normalize_item(term)
     if key == "" then return false end
 
-    M.senses[key] = M.senses[key] or {}
+    store.senses[key] = store.senses[key] or {}
     local low = trimmed:lower()
-    for _, ex in ipairs(M.senses[key]) do
+    for _, ex in ipairs(store.senses[key]) do
         if ex:lower() == low then return false end
     end
-    table.insert(M.senses[key], trimmed)
+    table.insert(store.senses[key], trimmed)
     return true
+end
+
+function M.add_target(term) return M.add_target_to(M, term) end
+function M.add_context_word(word) return M.add_context_to(M, word) end
+function M.add_sense(term, meaning) return M.add_sense_to(M, term, meaning) end
+
+function M.replace_from(store)
+    M.targets = store.targets or {}
+    M.context = store.context or {}
+    M.senses = store.senses or {}
+end
+
+function M.merge_store(store)
+    local added = 0
+    for w, _ in pairs(store.targets or {}) do
+        if add_to_set(M.targets, w) then added = added + 1 end
+    end
+    for w, _ in pairs(store.context or {}) do
+        add_to_set(M.context, w)
+    end
+    for k, arr in pairs(store.senses or {}) do
+        for _, s in ipairs(arr) do M.add_sense(k, s) end
+    end
+    return added
 end
 
 function M.build_known_set(context_as_known)
@@ -108,14 +136,7 @@ function M.load(vocab_v2_path, legacy_vocab_path, senses_path, legacy_senses_pat
 end
 
 function M.merge_from(other_targets, other_context)
-    local added = 0
-    for w, _ in pairs(other_targets or {}) do
-        if add_to_set(M.targets, w) then added = added + 1 end
-    end
-    for w, _ in pairs(other_context or {}) do
-        if add_to_set(M.context, w) then added = added + 1 end
-    end
-    return added
+    return M.merge_store({ targets = other_targets, context = other_context })
 end
 
 function M.has_target(term)
